@@ -9,11 +9,9 @@ import BasicService, {
   convertMongooseToServiceErrors,
 } from '../common/service/basicService/BasicService';
 import { PopulatedFriendship } from './type/populated-friendship.type';
-import { NotFoundServiceError } from './error/not-found.error';
 import { FriendlistDto } from './dto/friend-list.dto';
 import { InvalidIdsServiceError } from './error/duplicateId.error';
 import { FriendRequestDto } from './dto/FriendRequest.dto';
-
 @Injectable()
 export class FriendshipService {
   constructor(
@@ -23,6 +21,29 @@ export class FriendshipService {
   }
 
   public readonly basicService: BasicService;
+
+  /**
+   * Returns the other participant from each current accepted friendship.
+   *
+   * Only identifiers are read so callers that need a comparison population do
+   * not have to populate or copy friendship and player presentation data.
+   */
+  async getAcceptedFriendPlayerIds(playerId: string): Promise<string[]> {
+    const friendships = await this.model
+      .find({
+        status: FriendshipStatus.ACCEPTED,
+        $or: [{ playerA: playerId }, { playerB: playerId }],
+      })
+      .select({ playerA: 1, playerB: 1 })
+      .lean<Array<Pick<Friendship, 'playerA' | 'playerB'>>>();
+
+    const friendIds = friendships.map((friendship) => {
+      const playerA = friendship.playerA.toString();
+      return playerA === playerId ? friendship.playerB.toString() : playerA;
+    });
+
+    return [...new Set(friendIds)];
+  }
 
   /**
    * Returns a friendlist for a player.
@@ -40,6 +61,7 @@ export class FriendshipService {
         playerId,
         FriendshipStatus.ACCEPTED,
       );
+      if (friendships.length === 0) return [[], null];
       if (error) return [null, error];
 
       const filtered: FriendlistDto[] = friendships.map((doc) => {
@@ -141,7 +163,8 @@ export class FriendshipService {
       ])
       .lean<PopulatedFriendship[]>();
 
-    if (!friendships.length) return NotFoundServiceError;
+    if (friendships.length === 0) return [[], null];
+
     return [friendships, null];
   }
 

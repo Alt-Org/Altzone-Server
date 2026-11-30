@@ -3,6 +3,7 @@ import { MqttNotificationType } from '../../../common/service/notificator/enum/M
 import { MatchmakingAutoInviteType } from '../../../matchmaking/dto/createMatchmakingInvite.dto';
 import { InviteStatus } from '../../../matchmaking/enum/inviteStatus.enum';
 import { MatchStatus } from '../../../matchmaking/enum/matchStatus.enum';
+import { MatchFinishReason } from '../../../matchmaking/enum/matchFinishReason.enum';
 import { MatchType } from '../../../matchmaking/enum/matchType.enum';
 import { TeamSide } from '../../../matchmaking/enum/teamSide.enum';
 import { MatchmakingService } from '../../../matchmaking/matchmaking.service';
@@ -10,6 +11,16 @@ import { ActiveMatch } from '../../../matchmaking/type/activeMatch.type';
 import { SEReason } from '../../../common/service/basicService/SEReason';
 import ServiceError from '../../../common/service/basicService/ServiceError';
 import { ServerTaskName } from '../../../dailyTasks/enum/serverTaskName.enum';
+import { envVars } from '../../../common/service/envHandler/envVars';
+import { Environment as ServerEnvironment } from '../../../common/service/envHandler/enum/environment.enum';
+import {
+  MatchmakingMatchHistorySchema,
+  MatchmakingOpponentType,
+  MatchmakingParticipantOutcome,
+  MatchmakingRewardStatus,
+} from '../../../matchmaking/schema/matchmakingMatchHistory.schema';
+import mongoose from 'mongoose';
+import { MatchmakingRewardClaimSchema } from '../../../matchmaking/schema/matchmakingRewardClaim.schema';
 
 class InMemoryRedisService {
   readonly values = new Map<string, string>();
@@ -39,6 +50,25 @@ class InMemoryRedisService {
     this.values.delete(key);
     return true;
   });
+
+  compareAndSetMany = jest.fn(
+    async (
+      entries: Array<{
+        key: string;
+        expectedValue: string | null;
+        value: string;
+      }>,
+    ) => {
+      for (const entry of entries) {
+        if ((this.values.get(entry.key) ?? null) !== entry.expectedValue) {
+          return false;
+        }
+      }
+
+      for (const entry of entries) this.values.set(entry.key, entry.value);
+      return true;
+    },
+  );
 
   expire = jest.fn(async () => true);
 
@@ -98,13 +128,38 @@ type TestDeps = {
     inviteReceived: jest.Mock;
     matchFound: jest.Mock;
     matchEvent: jest.Mock;
+    botOpponentOffered: jest.Mock;
+    botOpponentDeclined: jest.Mock;
   };
   emitterService: {
     EmitNewDailyTaskEvent: jest.Mock;
   };
   queue: {
     scheduleClanOpponentTimeout: jest.Mock;
+    scheduleRandomOpponentTimeout: jest.Mock;
+    cancelClanOpponentTimeout: jest.Mock;
+    cancelRandomOpponentTimeout: jest.Mock;
   };
+  playerLeaderboardWinService: {
+    recordAcceptedPlayerWin: jest.Mock;
+  };
+  clanLeaderboardWinService: {
+    recordAcceptedClanWin: jest.Mock;
+  };
+  rewardClaimModel: {
+    updateOne: jest.Mock;
+  };
+  matchHistoryModel: {
+    updateOne: jest.Mock;
+    findOne: jest.Mock;
+  };
+  packageRaceBattleRewarder: {
+    rewardTeams: jest.Mock;
+  };
+  eventEmitter: {
+    emit: jest.Mock;
+  };
+  transactionSession: { id: string };
   service: MatchmakingService;
 };
 
@@ -137,7 +192,14 @@ const createService = (
     },
   };
   const clanService = {
-    readOneById: jest.fn(async (clanId: string) => [{ _id: clanId }, null]),
+    readOneById: jest.fn(async (clanId: string) => [
+      {
+        _id: clanId,
+        name: `Clan ${clanId}`,
+        tag: `TAG-${clanId}`,
+      },
+      null,
+    ]),
     basicService: {
       updateOneById: jest.fn(async () => [{}, null]),
     },
@@ -147,12 +209,44 @@ const createService = (
     inviteReceived: jest.fn(async () => undefined),
     matchFound: jest.fn(async () => undefined),
     matchEvent: jest.fn(async () => undefined),
+    botOpponentOffered: jest.fn(async () => undefined),
+    botOpponentDeclined: jest.fn(async () => undefined),
   };
   const emitterService = {
     EmitNewDailyTaskEvent: jest.fn(async () => undefined),
   };
   const queue = {
     scheduleClanOpponentTimeout: jest.fn(async () => undefined),
+    scheduleRandomOpponentTimeout: jest.fn(async () => undefined),
+    cancelClanOpponentTimeout: jest.fn(async () => undefined),
+    cancelRandomOpponentTimeout: jest.fn(async () => undefined),
+  };
+  const playerLeaderboardWinService = {
+    recordAcceptedPlayerWin: jest.fn(async () => true),
+  };
+  const clanLeaderboardWinService = {
+    recordAcceptedClanWin: jest.fn(async () => true),
+  };
+  const transactionSession = { id: 'matchmaking-transaction-session' };
+  const connection = {
+    transaction: jest.fn(async (callback: (session: unknown) => unknown) =>
+      callback(transactionSession),
+    ),
+  };
+  const rewardClaimModel = {
+    updateOne: jest.fn(async () => ({ upsertedCount: 1 })),
+  };
+  const matchHistoryModel = {
+    updateOne: jest.fn(async () => ({ upsertedCount: 1 })),
+    findOne: jest.fn(() => ({
+      lean: () => ({ exec: async () => null }),
+    })),
+  };
+  const packageRaceBattleRewarder = {
+    rewardTeams: jest.fn(async () => [null, null]),
+  };
+  const eventEmitter = {
+    emit: jest.fn(),
   };
   const service = new MatchmakingService(
     redis as any,
@@ -161,6 +255,13 @@ const createService = (
     notifier as any,
     emitterService as any,
     queue as any,
+    playerLeaderboardWinService as any,
+    clanLeaderboardWinService as any,
+    connection as any,
+    rewardClaimModel as any,
+    matchHistoryModel as any,
+    packageRaceBattleRewarder as any,
+    eventEmitter as any,
   );
 
   return {
@@ -170,6 +271,13 @@ const createService = (
     notifier,
     emitterService,
     queue,
+    playerLeaderboardWinService,
+    clanLeaderboardWinService,
+    rewardClaimModel,
+    matchHistoryModel,
+    packageRaceBattleRewarder,
+    eventEmitter,
+    transactionSession,
     service,
   } satisfies TestDeps;
 };
@@ -204,45 +312,87 @@ const createActiveBattleStartMatch = (
 describe('MatchmakingService flow', () => {
   const gameType = 1;
 
-  it('lists joinable RANDOM rooms for players outside the room', async () => {
+  it('creates RANDOM rooms as 1v1 rooms without bot fillers', async () => {
     const { service } = createService();
-    const [readyRoom] = await service.createInvite('player-1', {
-      matchType: MatchType.RANDOM,
-      gameType,
-    });
-    const [openRoom] = await service.createInvite('player-2', {
-      matchType: MatchType.RANDOM,
-      gameType,
-      allowBots: false,
-    });
 
-    const [visibleRooms, errors] = await service.getInvites('player-3');
+    const [room, errors] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+    });
 
     expect(errors).toBeNull();
-    expect(visibleRooms).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: readyRoom.id,
-          status: InviteStatus.READY,
-          players: ['player-1'],
-        }),
-        expect.objectContaining({
-          id: openRoom.id,
-          status: InviteStatus.OPEN,
-          players: ['player-2'],
-        }),
-      ]),
-    );
+    expect(room).toMatchObject({
+      matchType: MatchType.RANDOM,
+      gameType: 1,
+      teamSize: 1,
+      allowBots: false,
+      bots: [],
+      status: InviteStatus.READY,
+    });
   });
 
-  it('hides full and queued RANDOM rooms from players outside the room', async () => {
+  it('rejects 2v2 RANDOM rooms', async () => {
     const { service } = createService();
-    const [fullRoom] = await service.createInvite('player-1', {
+
+    const [room, errors] = await service.createInvite('player-1', {
       matchType: MatchType.RANDOM,
       gameType,
-      allowBots: false,
+      teamSize: 2,
     });
-    await service.joinInvite(fullRoom.id, 'player-2', {} as any);
+
+    expect(room).toBeNull();
+    expect(errors).toEqual([
+      expect.objectContaining({
+        reason: SEReason.VALIDATION,
+        field: 'teamSize',
+        value: 2,
+      }),
+    ]);
+  });
+
+  it('rejects RANDOM bot filling', async () => {
+    const { service } = createService();
+
+    const [room, errors] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+      allowBots: true,
+    });
+
+    expect(room).toBeNull();
+    expect(errors).toEqual([
+      expect.objectContaining({
+        reason: SEReason.NOT_ALLOWED,
+        field: 'allowBots',
+        value: true,
+      }),
+    ]);
+  });
+
+  it('rejects RANDOM automatic invites', async () => {
+    const { service } = createService();
+    const automaticInvite = {
+      type: MatchmakingAutoInviteType.PLAYER,
+      playerId: 'player-2',
+    };
+
+    const [room, errors] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+      automaticInvite,
+    });
+
+    expect(room).toBeNull();
+    expect(errors).toEqual([
+      expect.objectContaining({
+        reason: SEReason.NOT_ALLOWED,
+        field: 'automaticInvite',
+        value: automaticInvite,
+      }),
+    ]);
+  });
+
+  it('hides queued RANDOM rooms from players outside the room', async () => {
+    const { service } = createService();
     const [queuedRoom] = await service.createInvite('player-3', {
       matchType: MatchType.RANDOM,
       gameType,
@@ -252,15 +402,19 @@ describe('MatchmakingService flow', () => {
     const [visibleRooms, errors] = await service.getInvites('player-4');
 
     expect(errors).toBeNull();
-    expect(visibleRooms.map((room) => room.id)).not.toContain(fullRoom.id);
     expect(visibleRooms.map((room) => room.id)).not.toContain(queuedRoom.id);
   });
 
   it('allows only one concurrent join into the last real-player slot', async () => {
-    const { service } = createService();
+    const { service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-1',
+      'player-3': 'clan-1',
+    });
     const [room] = await service.createInvite('player-1', {
-      matchType: MatchType.RANDOM,
+      matchType: MatchType.CLAN,
       gameType,
+      teamSize: 2,
     });
 
     const results = await Promise.all([
@@ -283,11 +437,16 @@ describe('MatchmakingService flow', () => {
     expect(updatedRoom.bots).toHaveLength(0);
   });
 
-  it('replaces a RANDOM room bot when a real player joins', async () => {
-    const { service } = createService();
+  it('replaces a room bot when a real player joins', async () => {
+    const { service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-1',
+      'player-3': 'clan-2',
+    });
     const [room] = await service.createInvite('player-1', {
-      matchType: MatchType.RANDOM,
+      matchType: MatchType.CLAN,
       gameType,
+      teamSize: 2,
     });
 
     const [joinedRoom, joinErrors] = await service.joinInvite(
@@ -335,10 +494,14 @@ describe('MatchmakingService flow', () => {
   });
 
   it('keeps queued rooms visible to their owner and members', async () => {
-    const { service } = createService();
+    const { service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-1',
+    });
     const [room] = await service.createInvite('player-1', {
-      matchType: MatchType.RANDOM,
+      matchType: MatchType.CLAN,
       gameType,
+      teamSize: 2,
       allowBots: false,
     });
     await service.joinInvite(room.id, 'player-2', {} as any);
@@ -387,8 +550,8 @@ describe('MatchmakingService flow', () => {
     expect(outsiderRoomIds).toContain(customRoom.id);
   });
 
-  it('creates an active RANDOM match after ready room owners start matchmaking', async () => {
-    const { redis, notifier, service } = createService();
+  it('creates a default 1v1 RANDOM match after ready room owners start matchmaking', async () => {
+    const { redis, notifier, queue, service } = createService();
 
     const [firstInvite, firstErrors] = await service.createInvite('player-1', {
       matchType: MatchType.RANDOM,
@@ -420,7 +583,7 @@ describe('MatchmakingService flow', () => {
 
     expect(firstStartErrors).toBeNull();
     expect(secondStartErrors).toBeNull();
-    expect(queuedInvite.status).toBe('QUEUED');
+    expect(queuedInvite.status).toBe(InviteStatus.SEARCHING);
     expect(startedInvite.status).toBe('MATCHED');
 
     const [storedFirstInvite] = await service.getInvite(firstInvite.id);
@@ -434,15 +597,21 @@ describe('MatchmakingService flow', () => {
       matchType: MatchType.RANDOM,
       gameType,
       status: MatchStatus.ACTIVE,
-      teamSize: 2,
+      teamSize: 1,
     });
     expect(matches[0].teams[0].participants).toEqual([
-      { playerId: 'player-1', isBot: false },
-      expect.objectContaining({ isBot: true }),
+      {
+        playerId: 'player-1',
+        isBot: false,
+        displayName: 'Player 1',
+      },
     ]);
     expect(matches[0].teams[1].participants).toEqual([
-      { playerId: 'player-2', isBot: false },
-      expect.objectContaining({ isBot: true }),
+      {
+        playerId: 'player-2',
+        isBot: false,
+        displayName: 'Player 2',
+      },
     ]);
     expect(
       await redis.lrange(`matchmaking:queue:RANDOM:${gameType}`, 0, -1),
@@ -458,10 +627,59 @@ describe('MatchmakingService flow', () => {
       expect.objectContaining({ id: startedInvite.matchId }),
     );
     expect(notifier.matchEvent).not.toHaveBeenCalled();
+    expect(queue.cancelRandomOpponentTimeout).toHaveBeenCalledWith(
+      firstInvite.id,
+    );
+    expect(queue.cancelRandomOpponentTimeout).toHaveBeenCalledWith(
+      secondInvite.id,
+    );
+  });
+
+  it('pairs RANDOM players without considering their clan membership', async () => {
+    const { redis, service } = createService({
+      'player-1': 'shared-clan',
+      'player-2': 'shared-clan',
+    });
+    const [firstInvite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    const [secondInvite] = await service.createInvite('player-2', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+
+    await service.startRoom(firstInvite.id, 'player-1');
+    await service.startRoom(secondInvite.id, 'player-2');
+
+    const [match] = getStoredMatches(redis);
+    expect(match.matchType).toBe(MatchType.RANDOM);
+    expect(match.teams.flatMap((team) => team.participants)).toEqual([
+      {
+        playerId: 'player-1',
+        isBot: false,
+        displayName: 'Player 1',
+        clan: {
+          clanId: 'shared-clan',
+          name: 'Clan shared-clan',
+          tag: 'TAG-shared-clan',
+        },
+      },
+      {
+        playerId: 'player-2',
+        isBot: false,
+        displayName: 'Player 2',
+        clan: {
+          clanId: 'shared-clan',
+          name: 'Clan shared-clan',
+          tag: 'TAG-shared-clan',
+        },
+      },
+    ]);
   });
 
   it('keeps RANDOM rooms with different game types in separate queues', async () => {
-    const { redis, notifier, service } = createService();
+    const { redis, notifier, queue, service } = createService();
     const otherGameType = 2;
 
     const [firstInvite] = await service.createInvite('player-1', {
@@ -484,8 +702,8 @@ describe('MatchmakingService flow', () => {
 
     expect(firstErrors).toBeNull();
     expect(secondErrors).toBeNull();
-    expect(firstQueued.status).toBe(InviteStatus.QUEUED);
-    expect(secondQueued.status).toBe(InviteStatus.QUEUED);
+    expect(firstQueued.status).toBe(InviteStatus.SEARCHING);
+    expect(secondQueued.status).toBe(InviteStatus.SEARCHING);
     expect(getStoredMatches(redis)).toHaveLength(0);
     expect(
       await redis.lrange(`matchmaking:queue:RANDOM:${gameType}`, 0, -1),
@@ -494,9 +712,337 @@ describe('MatchmakingService flow', () => {
       await redis.lrange(`matchmaking:queue:RANDOM:${otherGameType}`, 0, -1),
     ).toEqual([secondInvite.id]);
     expect(notifier.matchFound).not.toHaveBeenCalled();
+    expect(queue.scheduleRandomOpponentTimeout).toHaveBeenCalledWith(
+      firstInvite.id,
+      20,
+    );
+    expect(queue.scheduleRandomOpponentTimeout).toHaveBeenCalledWith(
+      secondInvite.id,
+      20,
+    );
   });
 
-  it('creates a CLAN bot opponent when the opponent timeout expires', async () => {
+  it('offers a RANDOM bot opponent after the human search timeout', async () => {
+    const { redis, notifier, queue, service } = createService();
+    const [invite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+
+    const [searchingInvite] = await service.startRoom(invite.id, 'player-1');
+
+    expect(searchingInvite).toMatchObject({
+      status: InviteStatus.SEARCHING,
+      stateVersion: 1,
+      searchStartedAt: expect.any(String),
+    });
+    expect(queue.scheduleRandomOpponentTimeout).toHaveBeenCalledWith(
+      invite.id,
+      20,
+    );
+
+    await service.handleRandomOpponentTimeout(invite.id);
+
+    const [offeredInvite] = await service.getInvite(invite.id);
+    expect(offeredInvite).toMatchObject({
+      status: InviteStatus.BOT_OFFERED,
+      stateVersion: 2,
+      searchStartedAt: searchingInvite.searchStartedAt,
+      botOfferCreatedAt: expect.any(String),
+      bots: [],
+    });
+    expect(getStoredMatches(redis)).toHaveLength(0);
+    expect(
+      await redis.lrange(`matchmaking:queue:RANDOM:${gameType}`, 0, -1),
+    ).toEqual([]);
+    expect(notifier.inviteUpdated).toHaveBeenLastCalledWith(
+      'player-1',
+      expect.objectContaining({
+        id: invite.id,
+        status: InviteStatus.BOT_OFFERED,
+        botOfferCreatedAt: expect.any(String),
+      }),
+    );
+    expect(notifier.botOpponentOffered).toHaveBeenCalledWith('player-1', {
+      roomId: invite.id,
+      status: InviteStatus.BOT_OFFERED,
+      offeredAt: offeredInvite.botOfferCreatedAt,
+      expiresAt: undefined,
+      updatedAt: offeredInvite.updatedAt,
+    });
+  });
+
+  it('creates one 1v1 RANDOM bot match after the player accepts the offer', async () => {
+    const { redis, notifier, service } = createService();
+    const [invite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    await service.startRoom(invite.id, 'player-1');
+    await service.handleRandomOpponentTimeout(invite.id);
+
+    const [match, acceptErrors] = await service.acceptRandomBotOffer(
+      invite.id,
+      'player-1',
+    );
+
+    expect(acceptErrors).toBeNull();
+    expect(match).toMatchObject({
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+    });
+    expect(match.teams[0].players).toEqual([
+      expect.objectContaining({ playerId: 'player-1', isBot: false }),
+    ]);
+    expect(match.teams[0].bots).toEqual([]);
+    expect(match.teams[1].players).toEqual([]);
+    expect(match.teams[1].bots).toEqual([
+      expect.objectContaining({ isBot: true }),
+    ]);
+    const [storedMatch] = getStoredMatches(redis);
+    expect(storedMatch.teams[0].participants).toEqual([
+      expect.objectContaining({
+        playerId: 'player-1',
+        displayName: 'Player 1',
+      }),
+    ]);
+
+    const [matchedInvite] = await service.getInvite(invite.id);
+    expect(matchedInvite).toMatchObject({
+      status: InviteStatus.MATCHED,
+      matchId: match.id,
+      stateVersion: 3,
+    });
+    expect(notifier.matchFound).toHaveBeenCalledWith(
+      'player-1',
+      expect.objectContaining({ id: match.id }),
+    );
+
+    const [repeatedMatch, repeatedErrors] = await service.acceptRandomBotOffer(
+      invite.id,
+      'player-1',
+    );
+    expect(repeatedErrors).toBeNull();
+    expect(repeatedMatch.id).toBe(match.id);
+    expect(getStoredMatches(redis)).toHaveLength(1);
+  });
+
+  it('cancels a RANDOM request when the player declines the bot offer', async () => {
+    const { redis, notifier, queue, service } = createService();
+    const [invite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    await service.startRoom(invite.id, 'player-1');
+    await service.handleRandomOpponentTimeout(invite.id);
+
+    const [result, declineErrors] = await service.declineRandomBotOffer(
+      invite.id,
+      'player-1',
+    );
+
+    expect(result).toBeNull();
+    expect(declineErrors).toBeNull();
+    const [cancelledInvite] = await service.getInvite(invite.id);
+    expect(cancelledInvite).toMatchObject({
+      status: InviteStatus.CANCELLED,
+      stateVersion: 3,
+    });
+    expect(getStoredMatches(redis)).toHaveLength(0);
+    expect(redis.values.has('matchmaking:player-invite:player-1')).toBe(false);
+    expect(queue.cancelRandomOpponentTimeout).toHaveBeenCalledWith(invite.id);
+    expect(notifier.botOpponentDeclined).toHaveBeenCalledWith('player-1', {
+      roomId: invite.id,
+      status: InviteStatus.CANCELLED,
+      offeredAt: cancelledInvite.botOfferCreatedAt,
+      expiresAt: undefined,
+      updatedAt: cancelledInvite.updatedAt,
+    });
+
+    const [, repeatedErrors] = await service.declineRandomBotOffer(
+      invite.id,
+      'player-1',
+    );
+    expect(repeatedErrors).toBeNull();
+    expect(getStoredMatches(redis)).toHaveLength(0);
+  });
+
+  it('cancels a RANDOM human search and ignores its delayed timeout', async () => {
+    const { redis, queue, service } = createService();
+    const [invite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    await service.startRoom(invite.id, 'player-1');
+
+    const [, cancelErrors] = await service.cancelInvite(invite.id, 'player-1');
+    await service.handleRandomOpponentTimeout(invite.id);
+
+    expect(cancelErrors).toBeNull();
+    const [cancelledInvite] = await service.getInvite(invite.id);
+    expect(cancelledInvite.status).toBe(InviteStatus.CANCELLED);
+    expect(getStoredMatches(redis)).toHaveLength(0);
+    expect(
+      await redis.lrange(`matchmaking:queue:RANDOM:${gameType}`, 0, -1),
+    ).toEqual([]);
+    expect(queue.cancelRandomOpponentTimeout).toHaveBeenCalledWith(invite.id);
+  });
+
+  it('treats leaving during a pending RANDOM bot offer as cancellation', async () => {
+    const { queue, service } = createService();
+    const [invite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    await service.startRoom(invite.id, 'player-1');
+    await service.handleRandomOpponentTimeout(invite.id);
+
+    const [, leaveErrors] = await service.leaveRoom('player-1');
+
+    expect(leaveErrors).toBeNull();
+    const [cancelledInvite] = await service.getInvite(invite.id);
+    expect(cancelledInvite.status).toBe(InviteStatus.CANCELLED);
+    expect(queue.cancelRandomOpponentTimeout).toHaveBeenCalledWith(invite.id);
+  });
+
+  it('rejects a bot-offer response from anyone except the room owner', async () => {
+    const { service } = createService();
+    const [invite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    await service.startRoom(invite.id, 'player-1');
+    await service.handleRandomOpponentTimeout(invite.id);
+
+    const [match, errors] = await service.acceptRandomBotOffer(
+      invite.id,
+      'player-2',
+    );
+
+    expect(match).toBeNull();
+    expect(errors).toEqual([
+      expect.objectContaining({
+        reason: SEReason.NOT_AUTHORIZED,
+        field: 'playerId',
+        value: 'player-2',
+      }),
+    ]);
+  });
+
+  it('allows only acceptance or cancellation to consume a bot offer', async () => {
+    const { redis, service } = createService();
+    const [invite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    await service.startRoom(invite.id, 'player-1');
+    await service.handleRandomOpponentTimeout(invite.id);
+
+    const [acceptResult, cancelResult] = await Promise.all([
+      service.acceptRandomBotOffer(invite.id, 'player-1'),
+      service.cancelInvite(invite.id, 'player-1'),
+    ]);
+    const successfulTransitions = [acceptResult, cancelResult].filter(
+      ([, errors]) => errors === null,
+    );
+    const [finalInvite] = await service.getInvite(invite.id);
+    const matches = getStoredMatches(redis);
+
+    expect(successfulTransitions).toHaveLength(1);
+    expect([InviteStatus.MATCHED, InviteStatus.CANCELLED]).toContain(
+      finalInvite.status,
+    );
+    if (finalInvite.status === InviteStatus.MATCHED) {
+      expect(matches).toHaveLength(1);
+      expect(finalInvite.matchId).toBe(matches[0].id);
+    } else {
+      expect(matches).toHaveLength(0);
+    }
+  });
+
+  it('allows only human assignment or cancellation to consume a search', async () => {
+    const { redis, service } = createService();
+    const [firstInvite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    const [secondInvite] = await service.createInvite('player-2', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    await service.startRoom(firstInvite.id, 'player-1');
+
+    await Promise.all([
+      service.startRoom(secondInvite.id, 'player-2'),
+      service.cancelInvite(firstInvite.id, 'player-1'),
+    ]);
+
+    const [storedFirstInvite] = await service.getInvite(firstInvite.id);
+    const matches = getStoredMatches(redis);
+    expect([InviteStatus.MATCHED, InviteStatus.CANCELLED]).toContain(
+      storedFirstInvite.status,
+    );
+    expect(matches).toHaveLength(
+      storedFirstInvite.status === InviteStatus.MATCHED ? 1 : 0,
+    );
+  });
+
+  it('allows only human assignment or timeout to consume a RANDOM search', async () => {
+    const { redis, service } = createService();
+    const [firstInvite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    const [secondInvite] = await service.createInvite('player-2', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    await service.startRoom(firstInvite.id, 'player-1');
+
+    await Promise.all([
+      service.handleRandomOpponentTimeout(firstInvite.id),
+      service.startRoom(secondInvite.id, 'player-2'),
+    ]);
+
+    const [storedFirstInvite] = await service.getInvite(firstInvite.id);
+    const matches = getStoredMatches(redis);
+    expect([InviteStatus.BOT_OFFERED, InviteStatus.MATCHED]).toContain(
+      storedFirstInvite.status,
+    );
+    expect(matches).toHaveLength(
+      storedFirstInvite.status === InviteStatus.MATCHED ? 1 : 0,
+    );
+    if (storedFirstInvite.status === InviteStatus.MATCHED) {
+      expect(storedFirstInvite.matchId).toBe(matches[0].id);
+    } else {
+      expect(storedFirstInvite.matchId).toBeUndefined();
+      expect(storedFirstInvite.bots).toEqual([]);
+    }
+  });
+
+  it('ignores a delayed RANDOM timeout after a human match was created', async () => {
+    const { redis, service } = createService();
+    const [firstInvite] = await service.createInvite('player-1', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    const [secondInvite] = await service.createInvite('player-2', {
+      matchType: MatchType.RANDOM,
+      gameType,
+    });
+    await service.startRoom(firstInvite.id, 'player-1');
+    await service.startRoom(secondInvite.id, 'player-2');
+
+    await service.handleRandomOpponentTimeout(firstInvite.id);
+
+    const [storedFirstInvite] = await service.getInvite(firstInvite.id);
+    expect(storedFirstInvite.status).toBe(InviteStatus.MATCHED);
+    expect(getStoredMatches(redis)).toHaveLength(1);
+  });
+
+  it('creates a default 1v1 CLAN bot opponent when the opponent timeout expires', async () => {
     const { redis, notifier, queue, service } = createService({
       'player-1': 'clan-1',
     });
@@ -534,11 +1080,29 @@ describe('MatchmakingService flow', () => {
       matchType: MatchType.CLAN,
       gameType,
       status: MatchStatus.ACTIVE,
-      teamSize: 2,
+      teamSize: 1,
     });
     expect(matches[0].teams[0].clanId).toBe('clan-1');
+    expect(matches[0].teams[0]).toMatchObject({
+      clan: {
+        clanId: 'clan-1',
+        name: 'Clan clan-1',
+        tag: 'TAG-clan-1',
+      },
+      participants: [
+        {
+          playerId: 'player-1',
+          isBot: false,
+          displayName: 'Player 1',
+          clan: {
+            clanId: 'clan-1',
+            name: 'Clan clan-1',
+            tag: 'TAG-clan-1',
+          },
+        },
+      ],
+    });
     expect(matches[0].teams[1].participants).toEqual([
-      expect.objectContaining({ isBot: true }),
       expect.objectContaining({ isBot: true }),
     ]);
     expect(
@@ -549,6 +1113,147 @@ describe('MatchmakingService flow', () => {
       expect.objectContaining({ id: matchedInvite.matchId }),
     );
     expect(notifier.matchEvent).not.toHaveBeenCalled();
+  });
+
+  it('pairs default 1v1 CLAN rooms from different clans', async () => {
+    const { redis, service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-2',
+    });
+
+    const [firstInvite] = await service.createInvite('player-1', {
+      matchType: MatchType.CLAN,
+      gameType,
+    });
+    const [secondInvite] = await service.createInvite('player-2', {
+      matchType: MatchType.CLAN,
+      gameType,
+    });
+
+    await service.startRoom(firstInvite.id, 'player-1');
+    await service.startRoom(secondInvite.id, 'player-2');
+
+    const [match] = getStoredMatches(redis);
+    expect(match).toMatchObject({
+      matchType: MatchType.CLAN,
+      gameType,
+      teamSize: 1,
+    });
+    expect(match.teams).toEqual([
+      {
+        side: TeamSide.A,
+        clanId: 'clan-2',
+        clan: {
+          clanId: 'clan-2',
+          name: 'Clan clan-2',
+          tag: 'TAG-clan-2',
+        },
+        participants: [
+          {
+            playerId: 'player-2',
+            isBot: false,
+            displayName: 'Player 2',
+            clan: {
+              clanId: 'clan-2',
+              name: 'Clan clan-2',
+              tag: 'TAG-clan-2',
+            },
+          },
+        ],
+      },
+      {
+        side: TeamSide.B,
+        clanId: 'clan-1',
+        clan: {
+          clanId: 'clan-1',
+          name: 'Clan clan-1',
+          tag: 'TAG-clan-1',
+        },
+        participants: [
+          {
+            playerId: 'player-1',
+            isBot: false,
+            displayName: 'Player 1',
+            clan: {
+              clanId: 'clan-1',
+              name: 'Clan clan-1',
+              tag: 'TAG-clan-1',
+            },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('creates an explicit 2v2 CLAN match with bot-filled team slots', async () => {
+    const { redis, service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-2',
+    });
+
+    const [firstInvite] = await service.createInvite('player-1', {
+      matchType: MatchType.CLAN,
+      gameType,
+      teamSize: 2,
+    });
+    const [secondInvite] = await service.createInvite('player-2', {
+      matchType: MatchType.CLAN,
+      gameType,
+      teamSize: 2,
+    });
+
+    await service.startRoom(firstInvite.id, 'player-1');
+    await service.startRoom(secondInvite.id, 'player-2');
+
+    const [match] = getStoredMatches(redis);
+    expect(match).toMatchObject({
+      matchType: MatchType.CLAN,
+      gameType,
+      teamSize: 2,
+    });
+    expect(match.teams[0].participants).toEqual([
+      expect.objectContaining({
+        playerId: 'player-2',
+        isBot: false,
+        displayName: 'Player 2',
+        clan: expect.objectContaining({ clanId: 'clan-2' }),
+      }),
+      expect.objectContaining({ isBot: true }),
+    ]);
+    expect(match.teams[1].participants).toEqual([
+      expect.objectContaining({
+        playerId: 'player-1',
+        isBot: false,
+        displayName: 'Player 1',
+        clan: expect.objectContaining({ clanId: 'clan-1' }),
+      }),
+      expect.objectContaining({ isBot: true }),
+    ]);
+  });
+
+  it('does not pair CLAN rooms with different team sizes', async () => {
+    const { redis, service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-2',
+    });
+
+    const [oneVsOne] = await service.createInvite('player-1', {
+      matchType: MatchType.CLAN,
+      gameType,
+      teamSize: 1,
+    });
+    const [twoVsTwo] = await service.createInvite('player-2', {
+      matchType: MatchType.CLAN,
+      gameType,
+      teamSize: 2,
+    });
+
+    const [firstQueued] = await service.startRoom(oneVsOne.id, 'player-1');
+    const [secondQueued] = await service.startRoom(twoVsTwo.id, 'player-2');
+
+    expect(firstQueued.status).toBe(InviteStatus.QUEUED);
+    expect(secondQueued.status).toBe(InviteStatus.QUEUED);
+    expect(getStoredMatches(redis)).toHaveLength(0);
   });
 
   it('keeps CLAN rooms with different game types in separate queues', async () => {
@@ -582,6 +1287,237 @@ describe('MatchmakingService flow', () => {
     expect(notifier.matchFound).not.toHaveBeenCalled();
   });
 
+  it('allows only one CUSTOM member to move into the same free slot', async () => {
+    const { redis, notifier, service } = createService();
+    const roomId = '665af23e5e982f0013aa334b';
+    const [room] = await service.createInvite('player-1', {
+      matchType: MatchType.CUSTOM,
+      roomId,
+      teamSize: 2,
+    });
+    const [joined] = await service.joinInvite(room.id, 'player-2', { roomId });
+    const key = `matchmaking:invite:${room.id}`;
+    const stored = JSON.parse(redis.values.get(key)!);
+    redis.values.set(
+      key,
+      JSON.stringify({
+        ...stored,
+        readyPlayerIds: ['player-1', 'player-2'],
+        bots: [
+          { botId: 'bot-1', displayName: 'Bot 1', isBot: true, position: 3 },
+        ],
+      }),
+    );
+    notifier.inviteUpdated.mockClear();
+
+    for (const position of [0, 3, 4, 1.5]) {
+      const [result, errors] = await service.changeRoomPosition(
+        'player-2',
+        position,
+      );
+      expect(result).toBeNull();
+      expect(errors[0].field).toBe('position');
+    }
+    const [unchanged] = await service.changeRoomPosition('player-2', 1);
+    expect(unchanged.stateVersion).toBe(joined.stateVersion);
+    const [, outsiderErrors] = await service.changeRoomPosition('player-3', 2);
+    expect(outsiderErrors[0].reason).toBe(SEReason.NOT_FOUND);
+    expect(notifier.inviteUpdated).not.toHaveBeenCalled();
+
+    const results = await Promise.all(
+      ['player-2', 'player-1'].map((id) => service.changeRoomPosition(id, 2)),
+    );
+    expect(results.filter(([result]) => result !== null)).toHaveLength(1);
+    const [updated] = await service.getInvite(room.id);
+    const movedPlayer =
+      updated.playerPositions['player-2'] === 2 ? 'player-2' : 'player-1';
+    expect(updated.readyPlayerIds).not.toContain(movedPlayer);
+    expect(updated.readyPlayerIds).toHaveLength(1);
+    expect(updated.stateVersion).toBe(joined.stateVersion + 1);
+    expect(notifier.inviteUpdated).toHaveBeenCalledTimes(2);
+    for (const playerId of ['player-1', 'player-2']) {
+      expect(notifier.inviteUpdated).toHaveBeenCalledWith(
+        playerId,
+        expect.objectContaining({ playerPositions: updated.playerPositions }),
+      );
+    }
+  });
+
+  it('rejects position and readiness changes from an outsider with a stale room index', async () => {
+    const { redis, notifier, service } = createService();
+    const [room] = await service.createInvite('player-1', {
+      matchType: MatchType.CUSTOM,
+      roomId: '665af23e5e982f0013aa334b',
+    });
+    await redis.set('matchmaking:player-invite:player-2', room.id);
+    notifier.inviteUpdated.mockClear();
+
+    const results = await Promise.all([
+      service.changeRoomPosition('player-2', 1),
+      service.toggleRoomReady('player-2'),
+    ]);
+    for (const [result, errors] of results) {
+      expect(result).toBeNull();
+      expect(errors[0].reason).toBe(SEReason.NOT_ALLOWED);
+    }
+    const [unchanged] = await service.getInvite(room.id);
+    expect(unchanged).toEqual(room);
+    expect(notifier.inviteUpdated).not.toHaveBeenCalled();
+  });
+
+  it.each([MatchType.CUSTOM, MatchType.RANDOM, MatchType.CLAN])(
+    'rejects manual bot toggles when unavailable for a %s room',
+    async (matchType) => {
+      const { notifier, service } = createService({ 'player-1': 'clan-1' });
+      const [room, createErrors] = await service.createInvite('player-1', {
+        matchType,
+        roomId: '665af23e5e982f0013aa334b',
+        allowBots: matchType === MatchType.CLAN,
+      });
+      expect(createErrors).toBeNull();
+      notifier.inviteUpdated.mockClear();
+
+      const [result, errors] = await service.toggleRoomBot('player-1', 1);
+      expect(result).toBeNull();
+      expect(errors[0].reason).toBe(SEReason.NOT_ALLOWED);
+      const [unchanged] = await service.getInvite(room.id);
+      expect(unchanged).toEqual(room);
+      expect(notifier.inviteUpdated).not.toHaveBeenCalled();
+    },
+  );
+
+  it('toggles CUSTOM readiness and starts once after concurrent confirmations', async () => {
+    const { redis, notifier, service } = createService();
+    const roomId = '665af23e5e982f0013aa334b';
+    const [room] = await service.createInvite('player-1', {
+      matchType: MatchType.CUSTOM,
+      roomId,
+    });
+    const [waiting] = await service.toggleRoomReady('player-1');
+    expect(waiting.readyPlayerIds).toEqual(['player-1']);
+    expect(waiting.status).toBe(InviteStatus.OPEN);
+    expect(getStoredMatches(redis)).toHaveLength(0);
+    const [unready] = await service.toggleRoomReady('player-1');
+    expect(unready.readyPlayerIds).toEqual([]);
+    await service.toggleRoomReady('player-1');
+    const [joined] = await service.joinInvite(room.id, 'player-2', { roomId });
+    expect(joined.readyPlayerIds).toEqual([]);
+    notifier.inviteUpdated.mockClear();
+
+    const results = await Promise.all([
+      service.toggleRoomReady('player-1'),
+      service.toggleRoomReady('player-2'),
+    ]);
+    expect(results.map(([, errors]) => errors)).toEqual([null, null]);
+    const [match] = getStoredMatches(redis);
+    expect(getStoredMatches(redis)).toHaveLength(1);
+    expect(match.readyPlayerIds).toBeUndefined();
+    const [matchedRoom] = await service.getInvite(room.id);
+    expect(matchedRoom).toMatchObject({
+      matchId: match.id,
+      status: InviteStatus.MATCHED,
+      readyPlayerIds: expect.arrayContaining(['player-1', 'player-2']),
+    });
+    for (const playerId of ['player-1', 'player-2']) {
+      expect(notifier.inviteUpdated).toHaveBeenCalledWith(
+        playerId,
+        expect.objectContaining({ status: InviteStatus.MATCHED }),
+      );
+    }
+    expect(notifier.matchFound).toHaveBeenCalledTimes(2);
+    expect(notifier.matchFound).toHaveBeenCalledWith(
+      'player-1',
+      expect.objectContaining({ id: match.id }),
+      MqttNotificationType.CUSTOM_MATCH_READY,
+    );
+    expect(notifier.matchFound).toHaveBeenCalledWith(
+      'player-2',
+      expect.objectContaining({ id: match.id }),
+    );
+    const [, lateErrors] = await service.toggleRoomReady('player-1');
+    expect(lateErrors[0].reason).toBe(SEReason.NOT_FOUND);
+    expect(getStoredMatches(redis)).toHaveLength(1);
+    expect(notifier.matchFound).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets only the CUSTOM owner toggle bots in unoccupied player slots', async () => {
+    const { notifier, service } = createService();
+    const roomId = '665af23e5e982f0013aa334b';
+    const [room] = await service.createInvite('player-1', {
+      matchType: MatchType.CUSTOM,
+      roomId,
+      allowBots: true,
+      teamSize: 2,
+    });
+    await service.joinInvite(room.id, 'player-2', { roomId });
+    const [before] = await service.toggleRoomReady('player-2');
+    notifier.inviteUpdated.mockClear();
+
+    const [, nonOwnerErrors] = await service.toggleRoomBot('player-2', 2);
+    expect(nonOwnerErrors[0].reason).toBe(SEReason.NOT_AUTHORIZED);
+    for (const position of [1, 4]) {
+      const [result, errors] = await service.toggleRoomBot(
+        'player-1',
+        position,
+      );
+      expect(result).toBeNull();
+      expect(errors[0].field).toBe('position');
+    }
+    expect(notifier.inviteUpdated).not.toHaveBeenCalled();
+    const [unchanged] = await service.getInvite(room.id);
+    expect(unchanged).toEqual(before);
+
+    const results = await Promise.all([
+      service.toggleRoomBot('player-1', 2),
+      service.toggleRoomBot('player-1', 2),
+    ]);
+    const additions = results.flatMap(([updated]) =>
+      updated ? [updated] : [],
+    );
+    expect(additions).toHaveLength(1);
+    const [added] = additions;
+    expect(added.readyPlayerIds).toEqual([]);
+    expect(added.bots).toEqual([
+      expect.objectContaining({ position: 2, isBot: true }),
+    ]);
+    expect(notifier.inviteUpdated).toHaveBeenCalledTimes(2);
+    for (const playerId of ['player-1', 'player-2']) {
+      expect(notifier.inviteUpdated).toHaveBeenCalledWith(
+        playerId,
+        expect.objectContaining({ bots: added.bots, readyPlayerIds: [] }),
+      );
+    }
+
+    const [full] = await service.toggleRoomBot('player-1', 3);
+    expect(full.status).toBe(InviteStatus.READY);
+    await service.toggleRoomReady('player-2');
+    const [removed] = await service.toggleRoomBot('player-1', 2);
+    expect(removed.status).toBe(InviteStatus.OPEN);
+    expect(removed.readyPlayerIds).toEqual([]);
+    expect(removed.bots).toEqual([full.bots.find((bot) => bot.position === 3)]);
+    const [readded] = await service.toggleRoomBot('player-1', 2);
+    expect(readded.bots.find((bot) => bot.position === 2).botId).not.toBe(
+      added.bots[0].botId,
+    );
+  });
+
+  it('starts a bot-filled CUSTOM room after its only human confirms readiness', async () => {
+    const { redis, service } = createService();
+    const [room] = await service.createInvite('player-1', {
+      matchType: MatchType.CUSTOM,
+      roomId: '665af23e5e982f0013aa334b',
+      allowBots: true,
+    });
+    const [filled, botErrors] = await service.toggleRoomBot('player-1', 1);
+    expect(botErrors).toBeNull();
+    expect(filled.id).toBe(room.id);
+    const [matched, errors] = await service.toggleRoomReady('player-1');
+    expect(errors).toBeNull();
+    expect(matched.status).toBe(InviteStatus.MATCHED);
+    expect(matched.readyPlayerIds).toEqual(['player-1']);
+    expect(getStoredMatches(redis)).toHaveLength(1);
+  });
+
   it('copies the room game type to a CUSTOM match', async () => {
     const { redis, notifier, service } = createService();
 
@@ -591,6 +1527,11 @@ describe('MatchmakingService flow', () => {
       roomId: '665af23e5e982f0013aa334b',
       allowBots: true,
     });
+    const [joined] = await service.joinInvite(invite.id, 'player-2', {
+      roomId: invite.roomId,
+    });
+    expect(joined.playerPositions).toEqual({ 'player-1': 0, 'player-2': 1 });
+    expect(joined.stateVersion).toBe(invite.stateVersion + 1);
     const [matchedInvite, startErrors] = await service.startRoom(
       invite.id,
       'player-1',
@@ -615,12 +1556,78 @@ describe('MatchmakingService flow', () => {
     );
   });
 
+  it('preserves legacy CUSTOM bots without automatically filling new rooms', async () => {
+    const { redis, service } = createService();
+    const [invite, createErrors] = await service.createInvite('player-1', {
+      matchType: MatchType.CUSTOM,
+      gameType,
+      roomId: '665af23e5e982f0013aa334b',
+      teamSize: 2,
+      allowBots: true,
+    });
+
+    expect(invite).toMatchObject({
+      status: InviteStatus.OPEN,
+      playerPositions: { 'player-1': 0 },
+      readyPlayerIds: [],
+      bots: [],
+    });
+    const key = `matchmaking:invite:${invite.id}`;
+    const stored = JSON.parse(redis.values.get(key)!);
+    const { playerPositions, readyPlayerIds, ...legacy } = stored;
+    expect(playerPositions).toEqual({ 'player-1': 0 });
+    expect(readyPlayerIds).toEqual([]);
+    redis.values.set(
+      key,
+      JSON.stringify({
+        ...legacy,
+        status: InviteStatus.READY,
+        bots: [1, 2, 3].map((id) => ({
+          botId: `bot-${id}`,
+          displayName: `Bot ${id}`,
+          isBot: true,
+        })),
+      }),
+    );
+
+    const [matchedInvite, startErrors] = await service.startRoom(
+      invite.id,
+      'player-1',
+    );
+
+    expect(createErrors).toBeNull();
+    expect(startErrors).toBeNull();
+    expect(matchedInvite.status).toBe(InviteStatus.MATCHED);
+    const [match] = getStoredMatches(redis);
+    expect(match).toMatchObject({
+      matchType: MatchType.CUSTOM,
+      teamSize: 2,
+    });
+    expect(match.teams).toHaveLength(2);
+    expect(match.teams[0].participants).toHaveLength(2);
+    expect(match.teams[1].participants).toHaveLength(2);
+    expect(match.teams.flatMap((team) => team.participants)).toEqual([
+      expect.objectContaining({
+        playerId: 'player-1',
+        isBot: false,
+        displayName: 'Player 1',
+      }),
+      expect.objectContaining({ isBot: true }),
+      expect.objectContaining({ isBot: true }),
+      expect.objectContaining({ isBot: true }),
+    ]);
+  });
+
   it('removes a player from a room and notifies only the remaining players', async () => {
-    const { redis, notifier, service } = createService();
+    const { redis, notifier, service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-1',
+    });
 
     const [invite] = await service.createInvite('player-1', {
-      matchType: MatchType.RANDOM,
+      matchType: MatchType.CLAN,
       gameType,
+      teamSize: 2,
       allowBots: false,
     });
     await service.joinInvite(invite.id, 'player-2', {} as any);
@@ -705,11 +1712,15 @@ describe('MatchmakingService flow', () => {
   });
 
   it('removes a queued room from its queue and recalculates its status', async () => {
-    const { redis, service } = createService();
+    const { redis, service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-1',
+    });
 
     const [invite] = await service.createInvite('player-1', {
-      matchType: MatchType.RANDOM,
+      matchType: MatchType.CLAN,
       gameType,
+      teamSize: 2,
       allowBots: false,
     });
     await service.joinInvite(invite.id, 'player-2', {} as any);
@@ -724,16 +1735,20 @@ describe('MatchmakingService flow', () => {
     expect(updatedInvite.status).toBe(InviteStatus.OPEN);
     expect(updatedInvite.players).toEqual(['player-1']);
     expect(
-      await redis.lrange(`matchmaking:queue:RANDOM:${gameType}`, 0, -1),
+      await redis.lrange(`matchmaking:queue:CLAN:${gameType}`, 0, -1),
     ).toEqual([]);
   });
 
   it('recalculates bot fillers after a player leaves', async () => {
-    const { service } = createService();
+    const { service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-1',
+    });
 
     const [invite] = await service.createInvite('player-1', {
-      matchType: MatchType.RANDOM,
+      matchType: MatchType.CLAN,
       gameType,
+      teamSize: 2,
       allowBots: true,
     });
     const [joinedInvite] = await service.joinInvite(
@@ -816,7 +1831,14 @@ describe('MatchmakingService flow', () => {
       roomId,
       allowBots: true,
     });
-    const [matchedInvite] = await service.startRoom(invite.id, 'player-1');
+    await service.joinInvite(invite.id, 'player-2', { roomId });
+    const starts = await Promise.all([
+      service.startRoom(invite.id, 'player-1'),
+      service.startRoom(invite.id, 'player-1'),
+    ]);
+    const [matchedInvite] = starts.find(([room]) => room !== null)!;
+    expect(starts.filter(([room]) => room !== null)).toHaveLength(1);
+    expect(getStoredMatches(redis)).toHaveLength(1);
     await redis.set('matchmaking:player-invite:player-1', invite.id);
 
     const [, leaveErrors] = await service.leaveRoom('player-1');
@@ -829,7 +1851,11 @@ describe('MatchmakingService flow', () => {
       field: 'status',
       value: InviteStatus.MATCHED,
     });
-    expect(unchangedInvite.players).toEqual(['player-1']);
+    expect(unchangedInvite.players).toEqual(['player-1', 'player-2']);
+    expect(unchangedInvite.playerPositions).toEqual({
+      'player-1': 0,
+      'player-2': 1,
+    });
     expect(unchangedInvite.status).toBe(InviteStatus.MATCHED);
   });
 
@@ -912,10 +1938,13 @@ describe('MatchmakingService flow', () => {
   });
 
   it('sends an automatic player invite when creating a room', async () => {
-    const { notifier, service } = createService();
+    const { notifier, service } = createService({
+      'player-1': 'clan-1',
+      'player-2': 'clan-2',
+    });
 
     const [invite, errors] = await service.createInvite('player-1', {
-      matchType: MatchType.RANDOM,
+      matchType: MatchType.CLAN,
       gameType,
       automaticInvite: {
         type: MatchmakingAutoInviteType.PLAYER,
@@ -929,7 +1958,7 @@ describe('MatchmakingService flow', () => {
       MqttNotificationType.INVITE_RECEIVED,
       expect.objectContaining({
         id: invite.id,
-        matchType: MatchType.RANDOM,
+        matchType: MatchType.CLAN,
         gameType,
         status: invite.status,
         ownerPlayer: { playerId: 'player-1', name: 'Player 1', avatar: null },
@@ -948,7 +1977,7 @@ describe('MatchmakingService flow', () => {
     });
 
     const [invite, errors] = await service.createInvite('player-1', {
-      matchType: MatchType.RANDOM,
+      matchType: MatchType.CLAN,
       gameType,
       automaticInvite: {
         type: MatchmakingAutoInviteType.CLAN,
@@ -962,7 +1991,7 @@ describe('MatchmakingService flow', () => {
       MqttNotificationType.CLAN_INVITE_RECEIVED,
       expect.objectContaining({
         id: invite.id,
-        matchType: MatchType.RANDOM,
+        matchType: MatchType.CLAN,
         ownerPlayer: { playerId: 'player-1', name: 'Player 1', avatar: null },
         senderPlayer: { playerId: 'player-1', name: 'Player 1', avatar: null },
       }),
@@ -972,7 +2001,7 @@ describe('MatchmakingService flow', () => {
       MqttNotificationType.CLAN_INVITE_RECEIVED,
       expect.objectContaining({
         id: invite.id,
-        matchType: MatchType.RANDOM,
+        matchType: MatchType.CLAN,
         ownerPlayer: { playerId: 'player-1', name: 'Player 1', avatar: null },
         senderPlayer: { playerId: 'player-1', name: 'Player 1', avatar: null },
       }),
@@ -1044,8 +2073,8 @@ describe('MatchmakingService flow', () => {
         status: invite.status,
         ownerPlayer: { playerId: 'player-1', name: 'Player 1', avatar: null },
         senderPlayer: { playerId: 'player-1', name: 'Player 1', avatar: null },
-        teamSize: 2,
-        allowBots: true,
+        teamSize: 1,
+        allowBots: false,
         sentAt: expect.any(String),
       }),
     );
@@ -1292,7 +2321,7 @@ describe('MatchmakingService flow', () => {
     );
   });
 
-  it('handles repeated match start calls from the same participant idempotently', async () => {
+  it('handles concurrent match start calls from the same participant idempotently', async () => {
     const { redis, notifier, service } = createService();
     const match = createActiveBattleStartMatch({
       id: 'match-start-idempotent',
@@ -1309,20 +2338,29 @@ describe('MatchmakingService flow', () => {
     });
     await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
 
-    const [firstStart, firstErrors] = await service.startMatch(
-      match.id,
-      'player-1',
-    );
-    const [secondStart, secondErrors] = await service.startMatch(
-      match.id,
-      'player-1',
-    );
+    const [
+      [firstStart, firstErrors],
+      [secondStart, secondErrors],
+      [thirdStart, thirdErrors],
+    ] = await Promise.all([
+      service.startMatch(match.id, 'player-1'),
+      service.startMatch(match.id, 'player-1'),
+      service.startMatch(match.id, 'player-1'),
+    ]);
+    const storedMatch = JSON.parse(
+      await redis.get(`matchmaking:match:${match.id}`),
+    ) as ActiveMatch;
 
     expect(firstErrors).toBeNull();
     expect(secondErrors).toBeNull();
+    expect(thirdErrors).toBeNull();
     expect(firstStart.readyPlayerIds).toEqual(['player-1']);
     expect(secondStart.readyPlayerIds).toEqual(['player-1']);
+    expect(thirdStart.readyPlayerIds).toEqual(['player-1']);
     expect(secondStart.battleStartedAt).toBe(firstStart.battleStartedAt);
+    expect(thirdStart.battleStartedAt).toBe(firstStart.battleStartedAt);
+    expect(storedMatch.readyPlayerIds).toEqual(['player-1']);
+    expect(storedMatch.battleStartedAt).toBe(firstStart.battleStartedAt);
     expect(notifier.matchEvent).toHaveBeenCalledTimes(1);
     expect(notifier.matchEvent).toHaveBeenCalledWith(
       match.id,
@@ -1398,27 +2436,30 @@ describe('MatchmakingService flow', () => {
     });
   });
 
-  it('publishes MATCH_STARTED only after all real players are ready', async () => {
+  it('retains concurrent confirmations and publishes MATCH_STARTED once', async () => {
     const { redis, notifier, service } = createService();
     const match = createActiveBattleStartMatch({
       id: 'match-start-two-players',
     });
     await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
 
-    const [firstStart, firstErrors] = await service.startMatch(
-      match.id,
-      'player-1',
-    );
-    const [secondStart, secondErrors] = await service.startMatch(
-      match.id,
-      'player-2',
-    );
+    const [[firstStart, firstErrors], [secondStart, secondErrors]] =
+      await Promise.all([
+        service.startMatch(match.id, 'player-1'),
+        service.startMatch(match.id, 'player-2'),
+      ]);
+    const storedMatch = JSON.parse(
+      await redis.get(`matchmaking:match:${match.id}`),
+    ) as ActiveMatch;
 
     expect(firstErrors).toBeNull();
     expect(secondErrors).toBeNull();
-    expect(firstStart.battleStartedAt).toBeUndefined();
-    expect(secondStart.readyPlayerIds).toEqual(['player-1', 'player-2']);
-    expect(secondStart.battleStartedAt).toEqual(expect.any(String));
+    expect(
+      [firstStart, secondStart].some((result) => result.battleStartedAt),
+    ).toBe(true);
+    expect(storedMatch.readyPlayerIds).toEqual(['player-1', 'player-2']);
+    expect(storedMatch.battleStartedAt).toEqual(expect.any(String));
+    expect(redis.compareAndSetMany).toHaveBeenCalledTimes(3);
     expect(notifier.matchEvent).toHaveBeenCalledTimes(1);
     expect(notifier.matchEvent).toHaveBeenCalledWith(
       match.id,
@@ -1426,12 +2467,12 @@ describe('MatchmakingService flow', () => {
       expect.objectContaining({
         id: match.id,
         readyPlayerIds: ['player-1', 'player-2'],
-        battleStartedAt: secondStart.battleStartedAt,
+        battleStartedAt: storedMatch.battleStartedAt,
       }),
     );
   });
 
-  it('waits for all four real players before starting a 2v2 clientside battle', async () => {
+  it('retains all four concurrent confirmations before starting a 2v2 battle', async () => {
     const { redis, notifier, service } = createService();
     const match = createActiveBattleStartMatch({
       id: 'match-start-2v2',
@@ -1455,23 +2496,24 @@ describe('MatchmakingService flow', () => {
     });
     await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
 
-    await service.startMatch(match.id, 'player-1');
-    await service.startMatch(match.id, 'player-2');
-    const [thirdStart] = await service.startMatch(match.id, 'player-3');
-    const [fourthStart, fourthErrors] = await service.startMatch(
-      match.id,
-      'player-4',
-    );
+    const results = await Promise.all([
+      service.startMatch(match.id, 'player-1'),
+      service.startMatch(match.id, 'player-2'),
+      service.startMatch(match.id, 'player-3'),
+      service.startMatch(match.id, 'player-4'),
+    ]);
+    const storedMatch = JSON.parse(
+      await redis.get(`matchmaking:match:${match.id}`),
+    ) as ActiveMatch;
 
-    expect(fourthErrors).toBeNull();
-    expect(thirdStart.battleStartedAt).toBeUndefined();
-    expect(fourthStart.readyPlayerIds).toEqual([
+    expect(results.every(([, errors]) => errors === null)).toBe(true);
+    expect(storedMatch.readyPlayerIds).toEqual([
       'player-1',
       'player-2',
       'player-3',
       'player-4',
     ]);
-    expect(fourthStart.battleStartedAt).toEqual(expect.any(String));
+    expect(storedMatch.battleStartedAt).toEqual(expect.any(String));
     expect(notifier.matchEvent).toHaveBeenCalledTimes(1);
     expect(notifier.matchEvent).toHaveBeenCalledWith(
       match.id,
@@ -1552,6 +2594,10 @@ describe('MatchmakingService flow', () => {
       clanService,
       notifier,
       emitterService,
+      playerLeaderboardWinService,
+      clanLeaderboardWinService,
+      rewardClaimModel,
+      matchHistoryModel,
       service,
     } = createService();
     const match: ActiveMatch = {
@@ -1575,32 +2621,117 @@ describe('MatchmakingService flow', () => {
     await redis.set('matchmaking:match:match-1', JSON.stringify(match));
     await redis.set('matchmaking:match-player:player-1', 'match-1');
     await redis.set('matchmaking:match-player:player-2', 'match-1');
+    const detailedResult = {
+      winningSide: TeamSide.A,
+      finishReason: MatchFinishReason.COMPLETED,
+      teamScores: [
+        { side: TeamSide.A, score: 4 },
+        { side: TeamSide.B, score: 2 },
+      ],
+    };
 
     const [finishedMatch, errors] = await service.finishMatch(
       'match-1',
       'player-1',
-      { winningSide: TeamSide.A },
+      detailedResult,
     );
 
     expect(errors).toBeNull();
     expect(finishedMatch).toMatchObject({
       id: 'match-1',
       status: MatchStatus.FINISHED,
-      result: { winningSide: TeamSide.A },
+      result: detailedResult,
     });
-    expect(playerService.updatePlayerById).toHaveBeenCalledWith('player-1', {
-      $inc: {
-        battlePoints: 30,
-        'gameStatistics.playedBattles': 1,
-        'gameStatistics.wonBattles': 1,
+    expect(matchHistoryModel.updateOne).toHaveBeenCalledWith(
+      { matchId: 'match-1' },
+      {
+        $setOnInsert: expect.objectContaining({
+          matchId: 'match-1',
+          matchType: MatchType.RANDOM,
+          gameType,
+          teamSize: 1,
+          opponentType: MatchmakingOpponentType.HUMAN,
+          startedAt: new Date('2026-07-06T08:00:00.000Z'),
+          finishedAt: expect.any(Date),
+          result: detailedResult,
+          rewards: [
+            {
+              playerId: 'player-1',
+              outcome: MatchmakingParticipantOutcome.WIN,
+              battlePoints: 30,
+              statistics: { playedBattles: 1, wonBattles: 1 },
+            },
+            {
+              playerId: 'player-2',
+              outcome: MatchmakingParticipantOutcome.LOSS,
+              battlePoints: -20,
+              statistics: { playedBattles: 1, wonBattles: 0 },
+            },
+          ],
+          rewardStatus: MatchmakingRewardStatus.APPLIED,
+        }),
       },
-    });
-    expect(playerService.updatePlayerById).toHaveBeenCalledWith('player-2', {
-      $inc: {
-        battlePoints: -20,
-        'gameStatistics.playedBattles': 1,
+      { upsert: true, session: expect.anything() },
+    );
+    const historyOptions = (
+      matchHistoryModel.updateOne.mock.calls[0] as unknown[]
+    )[2] as { session: unknown };
+    const claimOptions = (
+      rewardClaimModel.updateOne.mock.calls[0] as unknown[]
+    )[2] as { session: unknown };
+    expect(claimOptions.session).toBe(historyOptions.session);
+    expect(
+      matchHistoryModel.updateOne.mock.invocationCallOrder[0],
+    ).toBeLessThan(rewardClaimModel.updateOne.mock.invocationCallOrder[0]);
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'match-1',
+        status: MatchStatus.FINISHED,
+        finishedAt: expect.any(String),
+        result: detailedResult,
+      }),
+      expect.anything(),
+    );
+    expect(
+      clanLeaderboardWinService.recordAcceptedClanWin,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'match-1', status: MatchStatus.FINISHED }),
+      expect.anything(),
+    );
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin.mock
+        .invocationCallOrder[0],
+    ).toBeLessThan(
+      clanLeaderboardWinService.recordAcceptedClanWin.mock
+        .invocationCallOrder[0],
+    );
+    expect(
+      clanLeaderboardWinService.recordAcceptedClanWin.mock
+        .invocationCallOrder[0],
+    ).toBeLessThan(playerService.updatePlayerById.mock.invocationCallOrder[0]);
+    expect(playerService.updatePlayerById).toHaveBeenCalledWith(
+      'player-1',
+      {
+        $inc: {
+          battlePoints: 30,
+          'gameStatistics.playedBattles': 1,
+          'gameStatistics.wonBattles': 1,
+        },
       },
-    });
+      expect.anything(),
+    );
+    expect(playerService.updatePlayerById).toHaveBeenCalledWith(
+      'player-2',
+      {
+        $inc: {
+          battlePoints: -20,
+          'gameStatistics.playedBattles': 1,
+        },
+      },
+      expect.anything(),
+    );
     expect(clanService.basicService.updateOneById).not.toHaveBeenCalled();
     expect(emitterService.EmitNewDailyTaskEvent).toHaveBeenCalledWith(
       'player-1',
@@ -1633,9 +2764,1008 @@ describe('MatchmakingService flow', () => {
     );
   });
 
+  it('applies normal win updates when a human wins against a bot', async () => {
+    const {
+      redis,
+      playerService,
+      clanService,
+      emitterService,
+      playerLeaderboardWinService,
+      clanLeaderboardWinService,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-human-beats-bot',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ botId: 'bot-1', displayName: 'Bot 1', isBot: true }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    const [finishedMatch, errors] = await service.finishMatch(
+      match.id,
+      'player-1',
+      { winningSide: TeamSide.A },
+    );
+
+    expect(errors).toBeNull();
+    expect(finishedMatch.status).toBe(MatchStatus.FINISHED);
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin,
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      clanLeaderboardWinService.recordAcceptedClanWin,
+    ).toHaveBeenCalledTimes(1);
+    expect(playerService.updatePlayerById).toHaveBeenCalledTimes(1);
+    expect(playerService.updatePlayerById).toHaveBeenCalledWith(
+      'player-1',
+      {
+        $inc: {
+          battlePoints: 30,
+          'gameStatistics.playedBattles': 1,
+          'gameStatistics.wonBattles': 1,
+        },
+      },
+      expect.anything(),
+    );
+    expect(clanService.basicService.updateOneById).not.toHaveBeenCalled();
+    expect(emitterService.EmitNewDailyTaskEvent).toHaveBeenCalledWith(
+      'player-1',
+      ServerTaskName.PLAY_A_BATTLE,
+      false,
+    );
+    expect(emitterService.EmitNewDailyTaskEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies normal loss updates when a human loses against a bot', async () => {
+    const { redis, playerService, emitterService, service } = createService();
+    const match: ActiveMatch = {
+      id: 'match-human-loses-to-bot',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ botId: 'bot-1', displayName: 'Bot 1', isBot: true }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    const [, errors] = await service.finishMatch(match.id, 'player-1', {
+      winningSide: TeamSide.B,
+    });
+
+    expect(errors).toBeNull();
+    expect(playerService.updatePlayerById).toHaveBeenCalledTimes(1);
+    expect(playerService.updatePlayerById).toHaveBeenCalledWith(
+      'player-1',
+      {
+        $inc: {
+          battlePoints: -20,
+          'gameStatistics.playedBattles': 1,
+        },
+      },
+      expect.anything(),
+    );
+    expect(emitterService.EmitNewDailyTaskEvent).toHaveBeenCalledWith(
+      'player-1',
+      ServerTaskName.PLAY_A_BATTLE,
+      false,
+    );
+  });
+
+  it('finishes an ineligible CUSTOM bot match without reward updates', async () => {
+    const {
+      redis,
+      playerService,
+      clanService,
+      emitterService,
+      playerLeaderboardWinService,
+      clanLeaderboardWinService,
+      rewardClaimModel,
+      matchHistoryModel,
+      notifier,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-custom-bot',
+      matchType: MatchType.CUSTOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ botId: 'bot-1', displayName: 'Bot 1', isBot: true }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    const [finishedMatch, errors] = await service.finishMatch(
+      match.id,
+      'player-1',
+      { winningSide: TeamSide.A },
+    );
+
+    expect(errors).toBeNull();
+    expect(finishedMatch.status).toBe(MatchStatus.FINISHED);
+    expect(matchHistoryModel.updateOne).toHaveBeenCalledWith(
+      { matchId: match.id },
+      {
+        $setOnInsert: expect.objectContaining({
+          matchId: match.id,
+          opponentType: MatchmakingOpponentType.BOT,
+          rewards: [],
+          rewardStatus: MatchmakingRewardStatus.NOT_ELIGIBLE,
+        }),
+      },
+      { upsert: true, session: expect.anything() },
+    );
+    expect(rewardClaimModel.updateOne).not.toHaveBeenCalled();
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin,
+    ).not.toHaveBeenCalled();
+    expect(
+      clanLeaderboardWinService.recordAcceptedClanWin,
+    ).not.toHaveBeenCalled();
+    expect(playerService.updatePlayerById).not.toHaveBeenCalled();
+    expect(clanService.basicService.updateOneById).not.toHaveBeenCalled();
+    expect(emitterService.EmitNewDailyTaskEvent).not.toHaveBeenCalled();
+    expect(redis.delete).not.toHaveBeenCalledWith(CacheKeys.PLAYER_LEADERBOARD);
+    expect(redis.delete).not.toHaveBeenCalledWith(CacheKeys.CLAN_LEADERBOARD);
+    expect(notifier.matchEvent).toHaveBeenCalledWith(
+      match.id,
+      'MATCH_FINISHED',
+      expect.objectContaining({ status: MatchStatus.FINISHED }),
+    );
+  });
+
+  it('persists MIXED participation and the match-time snapshots unchanged', async () => {
+    const { redis, matchHistoryModel, service } = createService({
+      'player-1': 'current-clan-1',
+      'player-2': 'current-clan-2',
+    });
+    const historicalClan = {
+      clanId: 'match-time-clan',
+      name: 'Match Time Clan',
+      tag: 'MTC',
+    };
+    const match: ActiveMatch = {
+      id: 'match-mixed-snapshots',
+      matchType: MatchType.CUSTOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 2,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [
+            {
+              playerId: 'player-1',
+              displayName: 'Match Time Player',
+              clan: historicalClan,
+              isBot: false,
+            },
+            { botId: 'bot-a', displayName: 'Bot A', isBot: true },
+          ],
+        },
+        {
+          side: TeamSide.B,
+          participants: [
+            {
+              playerId: 'player-2',
+              displayName: 'Opponent At Match Time',
+              isBot: false,
+            },
+            { botId: 'bot-b', displayName: 'Bot B', isBot: true },
+          ],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    const [, errors] = await service.finishMatch(match.id, 'player-1', {
+      winningSide: TeamSide.A,
+    });
+
+    expect(errors).toBeNull();
+    const history = (
+      matchHistoryModel.updateOne.mock.calls[0] as unknown[]
+    )[1] as { $setOnInsert: any };
+    expect(history.$setOnInsert).toMatchObject({
+      opponentType: MatchmakingOpponentType.MIXED,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [
+            {
+              playerId: 'player-1',
+              displayName: 'Match Time Player',
+              clan: historicalClan,
+              isBot: false,
+            },
+            { botId: 'bot-a', displayName: 'Bot A', isBot: true },
+          ],
+        },
+        {
+          side: TeamSide.B,
+          participants: [
+            {
+              playerId: 'player-2',
+              displayName: 'Opponent At Match Time',
+              isBot: false,
+            },
+            { botId: 'bot-b', displayName: 'Bot B', isBot: true },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('does not accept or record a finish result from a non-participant', async () => {
+    const {
+      redis,
+      playerLeaderboardWinService,
+      clanLeaderboardWinService,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-outsider-finish',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(
+      'matchmaking:match:match-outsider-finish',
+      JSON.stringify(match),
+    );
+
+    const [finishedMatch, errors] = await service.finishMatch(
+      match.id,
+      'player-3',
+      { winningSide: TeamSide.A },
+    );
+
+    expect(finishedMatch).toBeNull();
+    expect(errors).toEqual([
+      expect.objectContaining({
+        reason: SEReason.NOT_AUTHORIZED,
+        field: 'playerId',
+        value: 'player-3',
+      }),
+    ]);
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin,
+    ).not.toHaveBeenCalled();
+    expect(
+      clanLeaderboardWinService.recordAcceptedClanWin,
+    ).not.toHaveBeenCalled();
+  });
+
+  it('does not record the production win again when finish is retried', async () => {
+    const {
+      redis,
+      playerLeaderboardWinService,
+      clanLeaderboardWinService,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-finish-retry',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(
+      'matchmaking:match:match-finish-retry',
+      JSON.stringify(match),
+    );
+
+    const firstResult = await service.finishMatch(match.id, 'player-1', {
+      winningSide: TeamSide.A,
+    });
+    const retriedResult = await service.finishMatch(match.id, 'player-2', {
+      winningSide: TeamSide.A,
+    });
+
+    expect(firstResult[1]).toBeNull();
+    expect(retriedResult[1]).toBeNull();
+    expect(retriedResult[0].status).toBe(MatchStatus.FINISHED);
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin,
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      clanLeaderboardWinService.recordAcceptedClanWin,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows only one concurrent finish request to apply rewards', async () => {
+    const {
+      redis,
+      playerService,
+      playerLeaderboardWinService,
+      clanLeaderboardWinService,
+      rewardClaimModel,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-concurrent-finish',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    let releaseFirst!: () => void;
+    let firstEntered!: () => void;
+    const firstCanContinue = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const firstReachedRewards = new Promise<void>((resolve) => {
+      firstEntered = resolve;
+    });
+    playerLeaderboardWinService.recordAcceptedPlayerWin.mockImplementationOnce(
+      async () => {
+        firstEntered();
+        await firstCanContinue;
+        return true;
+      },
+    );
+
+    const firstFinish = service.finishMatch(match.id, 'player-1', {
+      winningSide: TeamSide.A,
+    });
+    await firstReachedRewards;
+    const secondResult = await service.finishMatch(match.id, 'player-2', {
+      winningSide: TeamSide.A,
+    });
+    releaseFirst();
+    const firstResult = await firstFinish;
+
+    expect(firstResult[1]).toBeNull();
+    expect(secondResult[0]).toBeNull();
+    expect(secondResult[1]).toEqual([
+      expect.objectContaining({
+        reason: SEReason.NOT_ALLOWED,
+        field: 'matchId',
+      }),
+    ]);
+    expect(rewardClaimModel.updateOne).toHaveBeenCalledTimes(1);
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin,
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      clanLeaderboardWinService.recordAcceptedClanWin,
+    ).toHaveBeenCalledTimes(1);
+    expect(playerService.updatePlayerById).toHaveBeenCalledTimes(2);
+  });
+
+  it('finishes a TESTING_SESSION match without reward side effects', async () => {
+    const originalEnvironment = envVars.ENVIRONMENT;
+    const {
+      redis,
+      playerService,
+      clanService,
+      emitterService,
+      playerLeaderboardWinService,
+      clanLeaderboardWinService,
+      rewardClaimModel,
+      matchHistoryModel,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-testing-session',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ botId: 'bot-1', displayName: 'Bot 1', isBot: true }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    try {
+      envVars.ENVIRONMENT = ServerEnvironment.TESTING_SESSION;
+      const [finishedMatch, errors] = await service.finishMatch(
+        match.id,
+        'player-1',
+        { winningSide: TeamSide.A },
+      );
+
+      expect(errors).toBeNull();
+      expect(finishedMatch.status).toBe(MatchStatus.FINISHED);
+      expect(matchHistoryModel.updateOne).toHaveBeenCalledWith(
+        { matchId: match.id },
+        {
+          $setOnInsert: expect.objectContaining({
+            matchId: match.id,
+            rewards: [],
+            rewardStatus: MatchmakingRewardStatus.NOT_ELIGIBLE,
+          }),
+        },
+        { upsert: true, session: expect.anything() },
+      );
+      expect(rewardClaimModel.updateOne).not.toHaveBeenCalled();
+      expect(
+        playerLeaderboardWinService.recordAcceptedPlayerWin,
+      ).not.toHaveBeenCalled();
+      expect(
+        clanLeaderboardWinService.recordAcceptedClanWin,
+      ).not.toHaveBeenCalled();
+      expect(playerService.updatePlayerById).not.toHaveBeenCalled();
+      expect(clanService.basicService.updateOneById).not.toHaveBeenCalled();
+      expect(emitterService.EmitNewDailyTaskEvent).not.toHaveBeenCalled();
+    } finally {
+      envVars.ENVIRONMENT = originalEnvironment;
+    }
+  });
+
+  describe('TESTING_SESSION package race battle points', () => {
+    const createHumanMatch = (id: string): ActiveMatch => ({
+      id,
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    });
+
+    const awardedReward = (matchId: string) => ({
+      boxId: 'box-1',
+      matchId,
+      matchType: MatchType.RANDOM,
+      awarded: true,
+      teams: [
+        {
+          teamId: 'team-1',
+          playerId: 'player-1',
+          side: TeamSide.A,
+          outcome: 'WIN',
+          points: 30,
+        },
+        {
+          teamId: 'team-2',
+          playerId: 'player-2',
+          side: TeamSide.B,
+          outcome: 'LOSS',
+          points: -20,
+        },
+      ],
+    });
+
+    let originalEnvironment: string;
+    beforeEach(() => {
+      originalEnvironment = envVars.ENVIRONMENT;
+      envVars.ENVIRONMENT = ServerEnvironment.TESTING_SESSION;
+    });
+    afterEach(() => {
+      envVars.ENVIRONMENT = originalEnvironment;
+    });
+
+    it('rewards the package race teams in the match finish transaction', async () => {
+      const {
+        redis,
+        packageRaceBattleRewarder,
+        eventEmitter,
+        transactionSession,
+        playerService,
+        clanService,
+        service,
+      } = createService();
+      const match = createHumanMatch('match-package-race');
+      await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+      const reward = awardedReward(match.id);
+      packageRaceBattleRewarder.rewardTeams.mockResolvedValue([reward, null]);
+
+      const [finishedMatch, errors] = await service.finishMatch(
+        match.id,
+        'player-1',
+        { winningSide: TeamSide.A },
+      );
+
+      expect(errors).toBeNull();
+      expect(finishedMatch.status).toBe(MatchStatus.FINISHED);
+      expect(packageRaceBattleRewarder.rewardTeams).toHaveBeenCalledTimes(1);
+      expect(packageRaceBattleRewarder.rewardTeams).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: match.id,
+          status: MatchStatus.FINISHED,
+          result: expect.objectContaining({ winningSide: TeamSide.A }),
+        }),
+        transactionSession,
+      );
+      expect(eventEmitter.emit).toHaveBeenCalledWith(
+        'packageRace.battlePointsAwarded',
+        reward,
+      );
+      expect(playerService.updatePlayerById).not.toHaveBeenCalled();
+      expect(clanService.basicService.updateOneById).not.toHaveBeenCalled();
+    });
+
+    it('does not publish the score when the battle was not counted', async () => {
+      const { redis, packageRaceBattleRewarder, eventEmitter, service } =
+        createService();
+      const match = createHumanMatch('match-package-race-skipped');
+      await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+      packageRaceBattleRewarder.rewardTeams.mockResolvedValue([
+        {
+          ...awardedReward(match.id),
+          awarded: false,
+          skipReason: 'RACE_NOT_ACTIVE',
+        },
+        null,
+      ]);
+
+      const [, errors] = await service.finishMatch(match.id, 'player-1', {
+        winningSide: TeamSide.A,
+      });
+
+      expect(errors).toBeNull();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('returns the errors and does not finish the match if the race update fails', async () => {
+      const {
+        redis,
+        notifier,
+        packageRaceBattleRewarder,
+        eventEmitter,
+        service,
+      } = createService();
+      const match = createHumanMatch('match-package-race-error');
+      await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+      const error = new ServiceError({ reason: SEReason.UNEXPECTED });
+      packageRaceBattleRewarder.rewardTeams.mockResolvedValue([null, [error]]);
+
+      const [finishedMatch, errors] = await service.finishMatch(
+        match.id,
+        'player-1',
+        { winningSide: TeamSide.A },
+      );
+
+      expect(finishedMatch).toBeNull();
+      expect(errors).toEqual([error]);
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+      expect(notifier.matchEvent).not.toHaveBeenCalled();
+      expect(getStoredMatches(redis)[0].status).toBe(MatchStatus.ACTIVE);
+    });
+
+    it('does not count a retried result whose history already exists', async () => {
+      const {
+        redis,
+        matchHistoryModel,
+        packageRaceBattleRewarder,
+        eventEmitter,
+        service,
+      } = createService();
+      const match = createHumanMatch('match-package-race-retry');
+      await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+      matchHistoryModel.updateOne.mockResolvedValue({ upsertedCount: 0 });
+
+      const [, errors] = await service.finishMatch(match.id, 'player-1', {
+        winningSide: TeamSide.A,
+      });
+
+      expect(errors).toBeNull();
+      expect(packageRaceBattleRewarder.rewardTeams).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+  });
+
+  it('does not use the package race outside TESTING_SESSION', async () => {
+    const {
+      redis,
+      packageRaceBattleRewarder,
+      eventEmitter,
+      playerService,
+      service,
+    } = createService();
+    const match = createActiveBattleStartMatch({ id: 'match-production' });
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    const [, errors] = await service.finishMatch(match.id, 'player-1', {
+      winningSide: TeamSide.A,
+    });
+
+    expect(errors).toBeNull();
+    expect(playerService.updatePlayerById).toHaveBeenCalled();
+    expect(packageRaceBattleRewarder.rewardTeams).not.toHaveBeenCalled();
+    expect(eventEmitter.emit).not.toHaveBeenCalled();
+  });
+
+  it('does not reapply rewards when the finished Redis state is lost', async () => {
+    const {
+      redis,
+      playerService,
+      emitterService,
+      playerLeaderboardWinService,
+      clanLeaderboardWinService,
+      rewardClaimModel,
+      matchHistoryModel,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-durable-reward-claim',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    matchHistoryModel.updateOne
+      .mockResolvedValueOnce({ upsertedCount: 1 })
+      .mockResolvedValueOnce({ upsertedCount: 0 });
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    const firstResult = await service.finishMatch(match.id, 'player-1', {
+      winningSide: TeamSide.A,
+    });
+
+    // Simulate Redis losing the finished snapshot and its short-lived lock
+    // while the durable Mongo reward claim remains.
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+    await redis.delete(`matchmaking:leaderboard-lock:${match.id}`);
+
+    const retriedResult = await service.finishMatch(match.id, 'player-1', {
+      winningSide: TeamSide.A,
+    });
+
+    expect(firstResult[1]).toBeNull();
+    expect(retriedResult[1]).toBeNull();
+    expect(retriedResult[0].status).toBe(MatchStatus.FINISHED);
+    expect(matchHistoryModel.updateOne).toHaveBeenCalledTimes(2);
+    expect(rewardClaimModel.updateOne).toHaveBeenCalledTimes(1);
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin,
+    ).toHaveBeenCalledTimes(1);
+    expect(
+      clanLeaderboardWinService.recordAcceptedClanWin,
+    ).toHaveBeenCalledTimes(1);
+    expect(playerService.updatePlayerById).toHaveBeenCalledTimes(2);
+    expect(emitterService.EmitNewDailyTaskEvent).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns permanent history when finish is retried after the Redis TTL', async () => {
+    const {
+      notifier,
+      emitterService,
+      playerLeaderboardWinService,
+      clanLeaderboardWinService,
+      rewardClaimModel,
+      matchHistoryModel,
+      service,
+    } = createService();
+    const history = {
+      matchId: 'match-history-retry',
+      matchType: MatchType.RANDOM,
+      gameType,
+      teamSize: 1,
+      opponentType: MatchmakingOpponentType.HUMAN,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [
+            {
+              playerId: 'player-1',
+              displayName: 'Player 1',
+              isBot: false,
+            },
+          ],
+        },
+        {
+          side: TeamSide.B,
+          participants: [
+            {
+              playerId: 'player-2',
+              displayName: 'Player 2',
+              isBot: false,
+            },
+          ],
+        },
+      ],
+      startedAt: new Date('2026-07-06T08:00:00.000Z'),
+      finishedAt: new Date('2026-07-06T08:05:00.000Z'),
+      result: {
+        winningSide: TeamSide.A,
+        finishReason: MatchFinishReason.FORFEIT,
+        teamScores: [
+          { side: TeamSide.A, score: 3 },
+          { side: TeamSide.B, score: 1 },
+        ],
+      },
+      rewards: [],
+      rewardStatus: MatchmakingRewardStatus.APPLIED,
+      createdAt: new Date('2026-07-06T08:05:00.000Z'),
+    };
+    matchHistoryModel.findOne.mockReturnValueOnce({
+      lean: () => ({ exec: async () => history }),
+    });
+
+    const [finishedMatch, errors] = await service.finishMatch(
+      history.matchId,
+      'player-1',
+      // The persisted authoritative result wins over a conflicting retry body.
+      { winningSide: TeamSide.B },
+    );
+
+    expect(errors).toBeNull();
+    expect(finishedMatch).toMatchObject({
+      id: history.matchId,
+      status: MatchStatus.FINISHED,
+      result: {
+        winningSide: TeamSide.A,
+        finishReason: MatchFinishReason.FORFEIT,
+        teamScores: [
+          { side: TeamSide.A, score: 3 },
+          { side: TeamSide.B, score: 1 },
+        ],
+      },
+    });
+    expect(matchHistoryModel.findOne).toHaveBeenCalledWith({
+      matchId: history.matchId,
+    });
+    expect(matchHistoryModel.updateOne).not.toHaveBeenCalled();
+    expect(rewardClaimModel.updateOne).not.toHaveBeenCalled();
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin,
+    ).not.toHaveBeenCalled();
+    expect(
+      clanLeaderboardWinService.recordAcceptedClanWin,
+    ).not.toHaveBeenCalled();
+    expect(emitterService.EmitNewDailyTaskEvent).not.toHaveBeenCalled();
+    expect(notifier.matchEvent).not.toHaveBeenCalled();
+  });
+
+  it('does not expose permanent match history to a non-participant retry', async () => {
+    const { matchHistoryModel, rewardClaimModel, service } = createService();
+    const history = {
+      matchId: 'match-history-outsider',
+      matchType: MatchType.RANDOM,
+      gameType,
+      teamSize: 1,
+      opponentType: MatchmakingOpponentType.BOT,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [
+            {
+              playerId: 'player-1',
+              displayName: 'Player 1',
+              isBot: false,
+            },
+          ],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ botId: 'bot-1', displayName: 'Bot 1', isBot: true }],
+        },
+      ],
+      startedAt: new Date('2026-07-06T08:00:00.000Z'),
+      finishedAt: new Date('2026-07-06T08:05:00.000Z'),
+      result: { winningSide: TeamSide.A },
+      rewards: [],
+      rewardStatus: MatchmakingRewardStatus.APPLIED,
+      createdAt: new Date('2026-07-06T08:05:00.000Z'),
+    };
+    matchHistoryModel.findOne.mockReturnValueOnce({
+      lean: () => ({ exec: async () => history }),
+    });
+
+    const [finishedMatch, errors] = await service.finishMatch(
+      history.matchId,
+      'player-2',
+      { winningSide: TeamSide.A },
+    );
+
+    expect(finishedMatch).toBeNull();
+    expect(errors).toEqual([
+      expect.objectContaining({
+        reason: SEReason.NOT_AUTHORIZED,
+        field: 'playerId',
+        value: 'player-2',
+      }),
+    ]);
+    expect(matchHistoryModel.updateOne).not.toHaveBeenCalled();
+    expect(rewardClaimModel.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('does not apply legacy updates when clan win recording fails', async () => {
+    const {
+      redis,
+      playerService,
+      notifier,
+      clanLeaderboardWinService,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-clan-win-recording-error',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    clanLeaderboardWinService.recordAcceptedClanWin.mockRejectedValueOnce(
+      new Error('clan win persistence failed'),
+    );
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    await expect(
+      service.finishMatch(match.id, 'player-1', {
+        winningSide: TeamSide.A,
+      }),
+    ).rejects.toThrow('clan win persistence failed');
+
+    expect(playerService.updatePlayerById).not.toHaveBeenCalled();
+    expect(notifier.matchEvent).not.toHaveBeenCalledWith(
+      match.id,
+      'MATCH_FINISHED',
+      expect.anything(),
+    );
+  });
+
+  it('does not publish or apply legacy updates when durable win recording fails', async () => {
+    const {
+      redis,
+      playerService,
+      notifier,
+      playerLeaderboardWinService,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-win-recording-error',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    playerLeaderboardWinService.recordAcceptedPlayerWin.mockRejectedValueOnce(
+      new Error('win persistence failed'),
+    );
+    await redis.set(
+      'matchmaking:match:match-win-recording-error',
+      JSON.stringify(match),
+    );
+
+    await expect(
+      service.finishMatch(match.id, 'player-1', {
+        winningSide: TeamSide.A,
+      }),
+    ).rejects.toThrow('win persistence failed');
+
+    const storedMatch = JSON.parse(
+      await redis.get('matchmaking:match:match-win-recording-error'),
+    ) as ActiveMatch;
+    expect(storedMatch.status).toBe(MatchStatus.ACTIVE);
+    expect(playerService.updatePlayerById).not.toHaveBeenCalled();
+    expect(notifier.matchEvent).not.toHaveBeenCalledWith(
+      match.id,
+      'MATCH_FINISHED',
+      expect.anything(),
+    );
+  });
+
   it('finishes a CLAN match with personal and clan leaderboard updates', async () => {
-    const { redis, playerService, clanService, emitterService, service } =
-      createService();
+    const {
+      redis,
+      playerService,
+      clanService,
+      emitterService,
+      playerLeaderboardWinService,
+      service,
+    } = createService();
     const match: ActiveMatch = {
       id: 'match-2',
       matchType: MatchType.CLAN,
@@ -1666,30 +3796,51 @@ describe('MatchmakingService flow', () => {
 
     expect(errors).toBeNull();
     expect(finishedMatch.result).toEqual({ winningSide: TeamSide.B });
-    expect(playerService.updatePlayerById).toHaveBeenCalledWith('player-1', {
-      $inc: {
-        battlePoints: -25,
-        'gameStatistics.playedBattles': 1,
+    expect(
+      playerLeaderboardWinService.recordAcceptedPlayerWin,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'match-2',
+        matchType: MatchType.CLAN,
+        status: MatchStatus.FINISHED,
+        result: { winningSide: TeamSide.B },
+      }),
+      expect.anything(),
+    );
+    expect(playerService.updatePlayerById).toHaveBeenCalledWith(
+      'player-1',
+      {
+        $inc: {
+          battlePoints: -25,
+          'gameStatistics.playedBattles': 1,
+        },
       },
-    });
-    expect(playerService.updatePlayerById).toHaveBeenCalledWith('player-2', {
-      $inc: {
-        battlePoints: 40,
-        'gameStatistics.playedBattles': 1,
-        'gameStatistics.wonBattles': 1,
+      expect.anything(),
+    );
+    expect(playerService.updatePlayerById).toHaveBeenCalledWith(
+      'player-2',
+      {
+        $inc: {
+          battlePoints: 40,
+          'gameStatistics.playedBattles': 1,
+          'gameStatistics.wonBattles': 1,
+        },
       },
-    });
+      expect.anything(),
+    );
     expect(clanService.basicService.updateOneById).toHaveBeenCalledWith(
       'clan-1',
       {
         $inc: { battlePoints: -25 },
       },
+      expect.objectContaining({ session: expect.anything() }),
     );
     expect(clanService.basicService.updateOneById).toHaveBeenCalledWith(
       'clan-2',
       {
         $inc: { battlePoints: 40 },
       },
+      expect.objectContaining({ session: expect.anything() }),
     );
     expect(emitterService.EmitNewDailyTaskEvent).toHaveBeenCalledWith(
       'player-1',
@@ -1702,6 +3853,65 @@ describe('MatchmakingService flow', () => {
       true,
     );
     expect(emitterService.EmitNewDailyTaskEvent).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not award clan points to a bot-only side', async () => {
+    const { redis, playerService, clanService, emitterService, service } =
+      createService();
+    const match: ActiveMatch = {
+      id: 'match-clan-bot-wins',
+      matchType: MatchType.CLAN,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          clanId: 'clan-1',
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          clanId: 'clan-bot',
+          participants: [{ botId: 'bot-1', displayName: 'Bot 1', isBot: true }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    const [, errors] = await service.finishMatch(match.id, 'player-1', {
+      winningSide: TeamSide.B,
+    });
+
+    expect(errors).toBeNull();
+    expect(playerService.updatePlayerById).toHaveBeenCalledWith(
+      'player-1',
+      {
+        $inc: {
+          battlePoints: -25,
+          'gameStatistics.playedBattles': 1,
+        },
+      },
+      expect.anything(),
+    );
+    expect(clanService.basicService.updateOneById).toHaveBeenCalledTimes(1);
+    expect(clanService.basicService.updateOneById).toHaveBeenCalledWith(
+      'clan-1',
+      { $inc: { battlePoints: -25 } },
+      expect.objectContaining({ session: expect.anything() }),
+    );
+    expect(
+      (clanService.basicService.updateOneById.mock.calls as unknown[][]).some(
+        ([clanId]) => clanId === 'clan-bot',
+      ),
+    ).toBe(false);
+    expect(emitterService.EmitNewDailyTaskEvent).toHaveBeenCalledTimes(1);
+    expect(emitterService.EmitNewDailyTaskEvent).toHaveBeenCalledWith(
+      'player-1',
+      ServerTaskName.PLAY_A_BATTLE,
+      true,
+    );
   });
 
   it('finishes a match even when daily task event emission fails', async () => {
@@ -1756,6 +3966,108 @@ describe('MatchmakingService flow', () => {
         status: MatchStatus.FINISHED,
       }),
     );
+  });
+
+  it('keeps the committed result when the finish MQTT notification fails', async () => {
+    const {
+      redis,
+      playerService,
+      notifier,
+      rewardClaimModel,
+      matchHistoryModel,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-finish-mqtt-error',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+    notifier.matchEvent.mockRejectedValueOnce(new Error('MQTT unavailable'));
+
+    await expect(
+      service.finishMatch(match.id, 'player-1', {
+        winningSide: TeamSide.A,
+      }),
+    ).rejects.toThrow('MQTT unavailable');
+
+    const storedMatch = JSON.parse(
+      await redis.get(`matchmaking:match:${match.id}`),
+    ) as ActiveMatch;
+    expect(storedMatch.status).toBe(MatchStatus.FINISHED);
+    expect(matchHistoryModel.updateOne).toHaveBeenCalledTimes(1);
+    expect(rewardClaimModel.updateOne).toHaveBeenCalledTimes(1);
+    expect(playerService.updatePlayerById).toHaveBeenCalledTimes(2);
+
+    const [retriedMatch, retryErrors] = await service.finishMatch(
+      match.id,
+      'player-1',
+      { winningSide: TeamSide.A },
+    );
+    expect(retryErrors).toBeNull();
+    expect(retriedMatch.status).toBe(MatchStatus.FINISHED);
+    expect(matchHistoryModel.updateOne).toHaveBeenCalledTimes(1);
+    expect(rewardClaimModel.updateOne).toHaveBeenCalledTimes(1);
+    expect(playerService.updatePlayerById).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not undo committed history or rewards when the Redis finish write fails', async () => {
+    const {
+      redis,
+      playerService,
+      notifier,
+      rewardClaimModel,
+      matchHistoryModel,
+      service,
+    } = createService();
+    const match: ActiveMatch = {
+      id: 'match-finish-redis-error',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+    redis.set.mockRejectedValueOnce(new Error('Redis unavailable'));
+
+    await expect(
+      service.finishMatch(match.id, 'player-1', {
+        winningSide: TeamSide.A,
+      }),
+    ).rejects.toThrow('Redis unavailable');
+
+    expect(matchHistoryModel.updateOne).toHaveBeenCalledTimes(1);
+    expect(rewardClaimModel.updateOne).toHaveBeenCalledTimes(1);
+    expect(playerService.updatePlayerById).toHaveBeenCalledTimes(2);
+    expect(notifier.matchEvent).not.toHaveBeenCalled();
+    const storedMatch = JSON.parse(
+      await redis.get(`matchmaking:match:${match.id}`),
+    ) as ActiveMatch;
+    expect(storedMatch.status).toBe(MatchStatus.ACTIVE);
   });
 
   it('returns service errors when player leaderboard update fails while finishing a match', async () => {
@@ -1871,5 +4183,70 @@ describe('MatchmakingService flow', () => {
       'MATCH_FINISHED',
       expect.anything(),
     );
+  });
+
+  it('rolls back permanent history and the reward claim when reward updates fail', async () => {
+    const { redis, playerService, service } = createService();
+    const historyModel = mongoose.connection.model(
+      'MatchmakingMatchHistoryAtomicTest',
+      MatchmakingMatchHistorySchema,
+    );
+    const rewardClaimModel = mongoose.connection.model(
+      'MatchmakingRewardClaimAtomicTest',
+      MatchmakingRewardClaimSchema,
+    );
+    const match: ActiveMatch = {
+      id: 'match-atomic-history-rollback',
+      matchType: MatchType.RANDOM,
+      gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        {
+          side: TeamSide.A,
+          participants: [{ playerId: 'player-1', isBot: false }],
+        },
+        {
+          side: TeamSide.B,
+          participants: [{ playerId: 'player-2', isBot: false }],
+        },
+      ],
+      startedAt: '2026-07-06T08:00:00.000Z',
+    };
+    const updateError = new ServiceError({
+      reason: SEReason.NOT_FOUND,
+      field: 'playerId',
+      value: 'player-1',
+      message: 'Player not found.',
+    });
+
+    await Promise.all([
+      historyModel.deleteMany({ matchId: match.id }),
+      rewardClaimModel.deleteMany({ battleId: match.id }),
+    ]);
+    (service as any).connection = mongoose.connection;
+    (service as any).matchHistoryModel = historyModel;
+    (service as any).rewardClaimModel = rewardClaimModel;
+    playerService.updatePlayerById.mockResolvedValueOnce([null, [updateError]]);
+    await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+
+    const [finishedMatch, errors] = await service.finishMatch(
+      match.id,
+      'player-1',
+      { winningSide: TeamSide.A },
+    );
+
+    expect(finishedMatch).toBeNull();
+    expect(errors).toEqual([updateError]);
+    await expect(
+      historyModel.countDocuments({ matchId: match.id }),
+    ).resolves.toBe(0);
+    await expect(
+      rewardClaimModel.countDocuments({ battleId: match.id }),
+    ).resolves.toBe(0);
+    const storedMatch = JSON.parse(
+      await redis.get(`matchmaking:match:${match.id}`),
+    ) as ActiveMatch;
+    expect(storedMatch.status).toBe(MatchStatus.ACTIVE);
   });
 });

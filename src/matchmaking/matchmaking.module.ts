@@ -12,6 +12,17 @@ import {
   MatchmakingQueue,
 } from './matchmaking.queue';
 import { MatchmakingService } from './matchmaking.service';
+import { LeaderboardModule } from '../leaderboard/leaderboard.module';
+import { MongooseModule } from '@nestjs/mongoose';
+import { ModelName } from '../common/enum/modelName.enum';
+import { MatchmakingRewardClaimSchema } from './schema/matchmakingRewardClaim.schema';
+import { MatchmakingMatchHistorySchema } from './schema/matchmakingMatchHistory.schema';
+import { BoxModule } from '../box/box.module';
+import {
+  PackageRaceBattleResult,
+  PackageRaceBattleResultSchema,
+} from '../box/packageRace/battle/packageRaceBattleResult.schema';
+import { PackageRaceBattleRewarder } from '../box/packageRace/battle/packageRaceBattleRewarder.service';
 
 /**
  * Wires the matchmaking feature together.
@@ -26,6 +37,22 @@ import { MatchmakingService } from './matchmaking.service';
     PlayerModule,
     ClanModule,
     EventEmitterCommonModule,
+    LeaderboardModule,
+    BoxModule,
+    MongooseModule.forFeature([
+      {
+        name: ModelName.MATCHMAKING_REWARD_CLAIM,
+        schema: MatchmakingRewardClaimSchema,
+      },
+      {
+        name: ModelName.MATCHMAKING_MATCH_HISTORY,
+        schema: MatchmakingMatchHistorySchema,
+      },
+      {
+        name: PackageRaceBattleResult.name,
+        schema: PackageRaceBattleResultSchema,
+      },
+    ]),
     BullModule.registerQueue({ name: MATCHMAKING_QUEUE }),
   ],
   controllers: [MatchmakingController],
@@ -34,6 +61,7 @@ import { MatchmakingService } from './matchmaking.service';
     MatchmakingNotifier,
     MatchmakingQueue,
     MatchmakingProcessor,
+    PackageRaceBattleRewarder,
   ],
   exports: [MatchmakingService, MatchmakingNotifier, MatchmakingQueue],
 })

@@ -1,5 +1,7 @@
 import { forwardRef, Inject, Injectable } from '@nestjs/common';
-import { Types, UpdateQuery } from 'mongoose';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { InjectConnection, InjectModel } from '@nestjs/mongoose';
+import { ClientSession, Connection, Model, Types, UpdateQuery } from 'mongoose';
 import { ClanService } from '../clan/clan.service';
 import { RedisService } from '../common/service/redis/redis.service';
 import { CacheKeys } from '../common/service/redis/cacheKeys.enum';
@@ -39,6 +41,7 @@ import { ActiveMatch } from './type/activeMatch.type';
 import { MatchmakingInvite } from './type/matchmakingInvite.type';
 import {
   MatchmakingBotParticipant,
+  MatchmakingClanSnapshot,
   MatchmakingParticipant,
   MatchmakingPlayerParticipant,
 } from './type/matchmakingParticipant.type';
@@ -47,6 +50,39 @@ import { Clan } from '../clan/clan.schema';
 import { TASK_CONSTS } from '../dailyTasks/consts/taskConstants';
 import EventEmitterService from '../common/service/EventEmitterService/EventEmitter.service';
 import { ServerTaskName } from '../dailyTasks/enum/serverTaskName.enum';
+import { PlayerLeaderboardWinService } from '../leaderboard/playerLeaderboardWin.service';
+import { ClanLeaderboardWinService } from '../leaderboard/clanLeaderboardWin.service';
+import {
+  getMatchRewardEligibility,
+  MatchRewardEligibility,
+} from '../leaderboard/util/getAcceptedLeaderboardWin';
+import { ModelName } from '../common/enum/modelName.enum';
+import { MatchmakingRewardClaimDocument } from './schema/matchmakingRewardClaim.schema';
+import {
+  MatchmakingMatchHistory,
+  MatchmakingMatchHistoryDocument,
+  MatchmakingOpponentType,
+  MatchmakingParticipantOutcome,
+  MatchmakingRewardStatus,
+} from './schema/matchmakingMatchHistory.schema';
+import { PackageRaceBattleRewarder } from '../box/packageRace/battle/packageRaceBattleRewarder.service';
+import {
+  PACKAGE_RACE_BATTLE_POINTS_AWARDED_EVENT,
+  PackageRaceBattleReward,
+} from '../box/packageRace/battle/packageRaceBattle.type';
+
+type PersistedMatchRewards = {
+  /** Production rewards (leaderboards, statistics, battlePoints) were applied */
+  rewardsApplied: boolean;
+  /** Box session package race battle points, null if the match is not a package race battle */
+  packageRaceBattleReward: PackageRaceBattleReward | null;
+};
+
+class MatchRewardUpdateError extends Error {
+  constructor(readonly serviceErrors: ServiceError[]) {
+    super('Failed to apply matchmaking rewards');
+  }
+}
 
 /**
  * Orchestrates matchmaking state transitions.
@@ -62,6 +98,7 @@ export class MatchmakingService {
   private readonly CANCELLED_INVITE_TTL_S = 60;
   private readonly FINISHED_MATCH_TTL_S = 10 * 60;
   private readonly CLAN_OPPONENT_TIMEOUT_S = 30;
+  private readonly RANDOM_OPPONENT_TIMEOUT_S = 20;
   private readonly INVITE_KEY_PREFIX = 'matchmaking:invite';
   private readonly PLAYER_INVITE_KEY_PREFIX = 'matchmaking:player-invite';
   private readonly QUEUE_KEY_PREFIX = 'matchmaking:queue';
@@ -80,6 +117,15 @@ export class MatchmakingService {
     private readonly emitterService: EventEmitterService,
     @Inject(forwardRef(() => MatchmakingQueue))
     private readonly queue: MatchmakingQueue,
+    private readonly playerLeaderboardWinService: PlayerLeaderboardWinService,
+    private readonly clanLeaderboardWinService: ClanLeaderboardWinService,
+    @InjectConnection() private readonly connection: Connection,
+    @InjectModel(ModelName.MATCHMAKING_REWARD_CLAIM)
+    private readonly rewardClaimModel: Model<MatchmakingRewardClaimDocument>,
+    @InjectModel(ModelName.MATCHMAKING_MATCH_HISTORY)
+    private readonly matchHistoryModel: Model<MatchmakingMatchHistoryDocument>,
+    private readonly packageRaceBattleRewarder: PackageRaceBattleRewarder,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   /**
@@ -112,7 +158,7 @@ export class MatchmakingService {
     const invite: MatchmakingInvite = this.recalculateInvite({
       id: new Types.ObjectId().toString(),
       matchType: body.matchType,
-      gameType: body.gameType,
+      gameType: this.resolveGameType(body),
       status: InviteStatus.OPEN,
       ownerPlayerId: playerId,
       clanId:
@@ -124,6 +170,7 @@ export class MatchmakingService {
       bots: [],
       teamSize: this.resolveTeamSize(body),
       allowBots: this.resolveAllowBots(body),
+      stateVersion: 0,
       createdAt: now,
       updatedAt: now,
     });
@@ -266,10 +313,17 @@ export class MatchmakingService {
     const updatedInvite = this.recalculateInvite({
       ...this.makeRoomForPlayer(invite),
       players: [...invite.players, playerId],
+      ...(invite.matchType === MatchType.CUSTOM ? { readyPlayerIds: [] } : {}),
       updatedAt: new Date().toISOString(),
     });
 
-    await this.saveInvite(updatedInvite);
+    if (invite.matchType === MatchType.CUSTOM) {
+      if (!(await this.updateCustomInvite(invite, updatedInvite))) {
+        return [null, this.customInviteChangedError(invite.id)];
+      }
+    } else {
+      await this.saveInvite(updatedInvite);
+    }
     await this.setPlayerInvite(playerId, updatedInvite.id);
     await this.notifyInvitePlayers(updatedInvite);
 
@@ -309,9 +363,30 @@ export class MatchmakingService {
       (invitePlayerId) => invitePlayerId !== playerId,
     );
     if (remainingPlayerIds.length === 0) {
+      if (invite.matchType === MatchType.CUSTOM) {
+        const removed = await this.redisService.deleteIfValue(
+          this.inviteKey(invite.id),
+          JSON.stringify(invite),
+        );
+        if (!removed) return [null, this.customInviteChangedError(invite.id)];
+        await this.redisService.deleteIfValue(
+          this.playerInviteKey(playerId),
+          invite.id,
+        );
+        return [null, null];
+      }
+      if (
+        invite.status === InviteStatus.SEARCHING ||
+        invite.status === InviteStatus.BOT_OFFERED
+      ) {
+        return this.cancelInvite(invite.id, playerId);
+      }
+
       if (invite.status === InviteStatus.QUEUED) {
         await this.removeInviteFromQueue(invite);
       }
+
+      await this.cancelOpponentTimeout(invite);
 
       await Promise.all([
         this.redisService.delete(this.playerInviteKey(playerId)),
@@ -321,8 +396,12 @@ export class MatchmakingService {
       return [null, null];
     }
 
-    if (invite.status === InviteStatus.QUEUED) {
+    if (
+      invite.status === InviteStatus.QUEUED ||
+      invite.status === InviteStatus.SEARCHING
+    ) {
       await this.removeInviteFromQueue(invite);
+      await this.cancelOpponentTimeout(invite);
     }
 
     const updatedAt = new Date().toISOString();
@@ -333,14 +412,259 @@ export class MatchmakingService {
           ? remainingPlayerIds[0]
           : invite.ownerPlayerId,
       players: remainingPlayerIds,
+      ...(invite.matchType === MatchType.CUSTOM ? { readyPlayerIds: [] } : {}),
       updatedAt,
     });
 
+    if (invite.matchType === MatchType.CUSTOM) {
+      if (!(await this.updateCustomInvite(invite, updatedInvite))) {
+        return [null, this.customInviteChangedError(invite.id)];
+      }
+    } else {
+      await this.saveInvite(updatedInvite);
+    }
     await this.redisService.delete(this.playerInviteKey(playerId));
-    await this.saveInvite(updatedInvite);
     await this.notifyInvitePlayers(updatedInvite);
 
     return [null, null];
+  }
+
+  async changeRoomPosition(
+    playerId: string,
+    position: number,
+  ): Promise<IServiceReturn<MatchmakingInviteDto>> {
+    const [invite, errors] = await this.getActiveInviteForPlayer(playerId);
+    if (errors) return [null, errors];
+
+    if (
+      !invite.players.includes(playerId) ||
+      invite.matchType !== MatchType.CUSTOM ||
+      (invite.status !== InviteStatus.OPEN &&
+        invite.status !== InviteStatus.READY)
+    ) {
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'inviteId',
+            value: invite.id,
+            message:
+              'Only members of an editable CUSTOM room can change position.',
+          }),
+        ],
+      ];
+    }
+
+    if (
+      !Number.isInteger(position) ||
+      position < 0 ||
+      position >= this.getInviteCapacity(invite)
+    ) {
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.VALIDATION,
+            field: 'position',
+            value: position,
+            message: 'Position is outside the room slot range.',
+          }),
+        ],
+      ];
+    }
+
+    const room = this.withCustomPositions(invite);
+    if (room.playerPositions[playerId] === position) {
+      return [this.toInviteDto(room), null];
+    }
+    if (
+      Object.values(room.playerPositions).includes(position) ||
+      room.bots.some((bot) => bot.position === position)
+    ) {
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'position',
+            value: position,
+            message: 'Position is already occupied.',
+          }),
+        ],
+      ];
+    }
+
+    const updatedRoom = {
+      ...room,
+      playerPositions: { ...room.playerPositions, [playerId]: position },
+      readyPlayerIds: room.readyPlayerIds.filter((id) => id !== playerId),
+      updatedAt: new Date().toISOString(),
+    };
+    if (!(await this.updateCustomInvite(invite, updatedRoom))) {
+      return [null, this.customInviteChangedError(invite.id)];
+    }
+    await this.notifyInvitePlayers(updatedRoom);
+    return [this.toInviteDto(updatedRoom), null];
+  }
+
+  async toggleRoomBot(
+    playerId: string,
+    position: number,
+  ): Promise<IServiceReturn<MatchmakingInviteDto>> {
+    const [invite, errors] = await this.getActiveInviteForPlayer(playerId);
+    if (errors) return [null, errors];
+
+    if (
+      !invite.players.includes(playerId) ||
+      invite.ownerPlayerId !== playerId
+    ) {
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_AUTHORIZED,
+            field: 'playerId',
+            value: playerId,
+            message: 'Only the room owner can manage bots.',
+          }),
+        ],
+      ];
+    }
+    if (
+      invite.matchType !== MatchType.CUSTOM ||
+      !invite.allowBots ||
+      (invite.status !== InviteStatus.OPEN &&
+        invite.status !== InviteStatus.READY)
+    ) {
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'inviteId',
+            value: invite.id,
+            message:
+              'Bots can only be managed in an editable CUSTOM room that allows bots.',
+          }),
+        ],
+      ];
+    }
+    if (
+      !Number.isInteger(position) ||
+      position < 0 ||
+      position >= this.getInviteCapacity(invite)
+    ) {
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.VALIDATION,
+            field: 'position',
+            value: position,
+            message: 'Position is outside the room slot range.',
+          }),
+        ],
+      ];
+    }
+
+    const room = this.withCustomPositions(invite);
+    if (Object.values(room.playerPositions).includes(position)) {
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'position',
+            value: position,
+            message: 'A player already occupies this position.',
+          }),
+        ],
+      ];
+    }
+
+    const botAtPosition = room.bots.find((bot) => bot.position === position);
+    const bots: MatchmakingBotParticipant[] = botAtPosition
+      ? room.bots.filter((bot) => bot !== botAtPosition)
+      : [
+          ...room.bots,
+          {
+            botId: `${room.id}:bot:${new Types.ObjectId().toString()}`,
+            displayName: `Bot ${position + 1}`,
+            isBot: true,
+            position,
+          },
+        ];
+    const updatedRoom = this.recalculateInvite({
+      ...room,
+      bots,
+      readyPlayerIds: [],
+      updatedAt: new Date().toISOString(),
+    });
+    if (!(await this.updateCustomInvite(invite, updatedRoom))) {
+      return [null, this.customInviteChangedError(invite.id)];
+    }
+    await this.notifyInvitePlayers(updatedRoom);
+    return [this.toInviteDto(updatedRoom), null];
+  }
+
+  async toggleRoomReady(
+    playerId: string,
+  ): Promise<IServiceReturn<MatchmakingInviteDto>> {
+    const [activeRoom, errors] = await this.getActiveInviteForPlayer(playerId);
+    if (errors) return [null, errors];
+
+    let invite = activeRoom;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) {
+        const [latest, readErrors] = await this.readInvite(activeRoom.id);
+        if (readErrors) return [null, readErrors];
+        invite = latest;
+      }
+      if (
+        invite.matchType !== MatchType.CUSTOM ||
+        !invite.players.includes(playerId) ||
+        (invite.status !== InviteStatus.OPEN &&
+          invite.status !== InviteStatus.READY)
+      ) {
+        return [
+          null,
+          [
+            new ServiceError({
+              reason: SEReason.NOT_ALLOWED,
+              field: 'inviteId',
+              value: invite.id,
+              message:
+                'Only members of an editable CUSTOM room can change readiness.',
+            }),
+          ],
+        ];
+      }
+
+      const room = this.withCustomPositions(invite);
+      const readyPlayers = new Set(room.readyPlayerIds);
+      if (!readyPlayers.delete(playerId)) readyPlayers.add(playerId);
+      const updatedRoom = {
+        ...room,
+        readyPlayerIds: [...readyPlayers],
+        updatedAt: new Date().toISOString(),
+      };
+      if (
+        this.isInviteFull(updatedRoom) &&
+        updatedRoom.players.every((id) => readyPlayers.has(id))
+      ) {
+        const matched = await this.commitCustomMatch(
+          invite,
+          updatedRoom,
+          room.ownerPlayerId,
+        );
+        if (matched) return [this.toInviteDto(matched), null];
+      } else if (await this.updateCustomInvite(invite, updatedRoom)) {
+        await this.notifyInvitePlayers(updatedRoom);
+        return [this.toInviteDto(updatedRoom), null];
+      }
+    }
+    return [null, this.customInviteChangedError(activeRoom.id)];
   }
 
   /**
@@ -382,9 +706,42 @@ export class MatchmakingService {
       ];
     }
 
+    if (invite.matchType === MatchType.CUSTOM) {
+      const matchedInvite = await this.commitCustomMatch(invite, invite);
+      if (!matchedInvite)
+        return [null, this.customInviteChangedError(invite.id)];
+      return [this.toInviteDto(matchedInvite), null];
+    }
+
     const processedInvite = await this.processReadyInvite(invite);
 
     return [this.toInviteDto(processedInvite), null];
+  }
+
+  private async commitCustomMatch(
+    previous: MatchmakingInvite,
+    room: MatchmakingInvite,
+    photonHostId?: string,
+  ) {
+    const match = await this.createCustomMatch(room);
+    const matchedRoom = {
+      ...room,
+      status: InviteStatus.MATCHED,
+      matchId: match.id,
+      updatedAt: match.startedAt,
+    };
+    if (!(await this.updateCustomInvite(previous, matchedRoom, match)))
+      return null;
+    await Promise.all(
+      room.players.map((id) =>
+        this.redisService.deleteIfValue(this.playerInviteKey(id), room.id),
+      ),
+    );
+    await Promise.all([
+      this.notifyInvitePlayers(matchedRoom),
+      this.notifyMatchPlayers(match, photonHostId),
+    ]);
+    return matchedRoom;
   }
 
   /**
@@ -538,35 +895,75 @@ export class MatchmakingService {
       ];
     }
 
+    if (invite.status === InviteStatus.CANCELLED) return [null, null];
+
     const cancelledInvite: MatchmakingInvite = {
       ...invite,
       status: InviteStatus.CANCELLED,
+      stateVersion: invite.stateVersion + 1,
       updatedAt: new Date().toISOString(),
     };
 
+    const cancelled = await this.redisService.compareAndSetMany([
+      {
+        key: this.inviteKey(invite.id),
+        expectedValue: JSON.stringify(invite),
+        value: JSON.stringify(cancelledInvite),
+        ttlS: this.CANCELLED_INVITE_TTL_S,
+      },
+    ]);
+    if (!cancelled) {
+      const [latestInvite, latestErrors] = await this.readInvite(inviteId);
+      if (latestErrors) return [null, latestErrors];
+      if (latestInvite.status === InviteStatus.CANCELLED) return [null, null];
+
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'status',
+            value: latestInvite.status,
+            message: 'The invite state changed before it could be cancelled.',
+          }),
+        ],
+      ];
+    }
+
     await this.removeInviteFromQueue(invite);
-    await this.saveInvite(cancelledInvite, this.CANCELLED_INVITE_TTL_S);
+    await this.cancelOpponentTimeout(invite);
     await Promise.all(
       invite.players.map((invitePlayerId) =>
         this.redisService.delete(this.playerInviteKey(invitePlayerId)),
       ),
     );
     await this.notifyInvitePlayers(cancelledInvite);
+    if (invite.status === InviteStatus.BOT_OFFERED) {
+      await this.notifier.botOpponentDeclined(
+        invite.ownerPlayerId,
+        this.toBotOfferDto(cancelledInvite),
+      );
+    }
 
     return [null, null];
   }
 
   /**
-   * Finishes an active match once, updates the correct battlePoints
-   * leaderboards, and keeps the completed match briefly available in Redis for
-   * clients that refresh.
+   * Accepts an active match result from an authenticated participant, finishes
+   * the match once, updates the correct leaderboards, and keeps the completed
+   * match briefly available in Redis for clients that refresh.
+   *
+   * This is the current authoritative server state transition: the service
+   * validates membership and active state and assigns the completion time.
+   * The winning side is participant-reported until an independently verified
+   * result protocol is introduced.
    */
   async finishMatch(
     matchId: string,
     playerId: string,
     body: FinishMatchDto,
   ): Promise<IServiceReturn<MatchmakingMatchDto>> {
-    const [match, matchErrors] = await this.readMatch(matchId);
+    const [match, matchErrors] = await this.readMatchForFinish(matchId);
     if (matchErrors) return [null, matchErrors];
 
     if (!this.matchHasPlayer(match, playerId)) {
@@ -616,17 +1013,48 @@ export class MatchmakingService {
       ...match,
       status: MatchStatus.FINISHED,
       finishedAt: new Date().toISOString(),
-      result: { winningSide: body.winningSide },
+      result: {
+        winningSide: body.winningSide,
+        finishReason: body.finishReason,
+        teamScores: body.teamScores,
+      },
     };
 
-    const leaderboardErrors =
-      await this.updateLeaderboardsForFinishedMatch(finishedMatch);
-    if (leaderboardErrors) return [null, leaderboardErrors];
+    const rewardEligibility = getMatchRewardEligibility(finishedMatch);
 
-    await this.emitDailyTaskEventsForFinishedMatch(finishedMatch);
+    let persisted: PersistedMatchRewards;
+    try {
+      persisted = await this.persistFinishedMatchAndRewards(
+        finishedMatch,
+        rewardEligibility,
+      );
+    } catch (error) {
+      if (error instanceof MatchRewardUpdateError) {
+        return [null, error.serviceErrors];
+      }
+      throw error;
+    }
+    const { rewardsApplied, packageRaceBattleReward } = persisted;
+
+    if (rewardsApplied && rewardEligibility.eligible) {
+      await this.emitDailyTaskEventsForFinishedMatch(
+        finishedMatch,
+        rewardEligibility.humanParticipantIds,
+      );
+    }
+
+    // The package race publishes the updated team scores
+    if (packageRaceBattleReward?.awarded) {
+      this.eventEmitter.emit(
+        PACKAGE_RACE_BATTLE_POINTS_AWARDED_EVENT,
+        packageRaceBattleReward,
+      );
+    }
 
     await this.saveFinishedMatch(finishedMatch);
-    await this.invalidateLeaderboardCaches();
+    if (rewardsApplied) {
+      await this.invalidateLeaderboardCaches();
+    }
     await this.notifier.matchEvent(
       finishedMatch.id,
       'MATCH_FINISHED',
@@ -644,68 +1072,101 @@ export class MatchmakingService {
     matchId: string,
     playerId: string,
   ): Promise<IServiceReturn<MatchmakingMatchDto>> {
-    const [match, matchErrors] = await this.readMatch(matchId);
-    if (matchErrors) return [null, matchErrors];
+    const matchKey = this.matchKey(matchId);
 
-    if (match.status !== MatchStatus.ACTIVE) {
-      return [
-        null,
-        [
-          new ServiceError({
-            reason: SEReason.NOT_ALLOWED,
-            field: 'matchId',
-            value: matchId,
-            message: 'Only active matchmaking matches can be started.',
-          }),
-        ],
-      ];
-    }
+    // The whole match is stored as one Redis value. Use optimistic locking so
+    // concurrent readiness confirmations cannot overwrite each other.
+    while (true) {
+      const matchRaw = await this.redisService.get(matchKey);
+      if (!matchRaw) {
+        return [
+          null,
+          [
+            new ServiceError({
+              reason: SEReason.NOT_FOUND,
+              field: 'matchId',
+              value: matchId,
+              message: 'Matchmaking match not found.',
+            }),
+          ],
+        ];
+      }
 
-    if (!this.matchHasPlayer(match, playerId)) {
-      return [
-        null,
-        [
-          new ServiceError({
-            reason: SEReason.NOT_AUTHORIZED,
-            field: 'playerId',
-            value: playerId,
-            message: 'Only match participants can start the match.',
-          }),
-        ],
-      ];
-    }
+      const match = JSON.parse(matchRaw) as ActiveMatch;
 
-    const requiredPlayerIds = Array.from(new Set(this.getRealPlayerIds(match)));
-    const readyPlayerIds = Array.from(
-      new Set([
-        ...(match.readyPlayerIds ?? []).filter((readyPlayerId) =>
-          requiredPlayerIds.includes(readyPlayerId),
-        ),
-        playerId,
-      ]),
-    );
-    const allPlayersReady = requiredPlayerIds.every((requiredPlayerId) =>
-      readyPlayerIds.includes(requiredPlayerId),
-    );
-    const startedMatch: ActiveMatch = {
-      ...match,
-      readyPlayerIds,
-      battleStartedAt:
-        match.battleStartedAt ??
-        (allPlayersReady ? new Date().toISOString() : undefined),
-    };
+      if (match.status !== MatchStatus.ACTIVE) {
+        return [
+          null,
+          [
+            new ServiceError({
+              reason: SEReason.NOT_ALLOWED,
+              field: 'matchId',
+              value: matchId,
+              message: 'Only active matchmaking matches can be started.',
+            }),
+          ],
+        ];
+      }
 
-    await this.saveMatch(startedMatch);
+      if (!this.matchHasPlayer(match, playerId)) {
+        return [
+          null,
+          [
+            new ServiceError({
+              reason: SEReason.NOT_AUTHORIZED,
+              field: 'playerId',
+              value: playerId,
+              message: 'Only match participants can start the match.',
+            }),
+          ],
+        ];
+      }
 
-    if (allPlayersReady && !match.battleStartedAt) {
-      await this.notifier.matchEvent(
-        startedMatch.id,
-        MqttNotificationType.MATCH_STARTED,
-        await this.toMqttMatchDto(startedMatch),
+      const requiredPlayerIds = Array.from(
+        new Set(this.getRealPlayerIds(match)),
       );
-    }
+      const readyPlayerIds = Array.from(
+        new Set([
+          ...(match.readyPlayerIds ?? []).filter((readyPlayerId) =>
+            requiredPlayerIds.includes(readyPlayerId),
+          ),
+          playerId,
+        ]),
+      );
+      const allPlayersReady = requiredPlayerIds.every((requiredPlayerId) =>
+        readyPlayerIds.includes(requiredPlayerId),
+      );
+      const startsBattle = allPlayersReady && !match.battleStartedAt;
+      const startedMatch: ActiveMatch = {
+        ...match,
+        readyPlayerIds,
+        battleStartedAt: startsBattle
+          ? new Date().toISOString()
+          : match.battleStartedAt,
+      };
 
-    return [this.toMatchDto(startedMatch), null];
+      const updated = await this.redisService.compareAndSetMany([
+        {
+          key: matchKey,
+          expectedValue: matchRaw,
+          value: JSON.stringify(startedMatch),
+        },
+      ]);
+      if (!updated) continue;
+
+      // Only the request whose atomic state transition set battleStartedAt may
+      // publish MATCH_STARTED. Retried and duplicate requests observe the
+      // timestamp and return the current state without publishing again.
+      if (startsBattle) {
+        await this.notifier.matchEvent(
+          startedMatch.id,
+          MqttNotificationType.MATCH_STARTED,
+          await this.toMqttMatchDto(startedMatch),
+        );
+      }
+
+      return [this.toMatchDto(startedMatch), null];
+    }
   }
 
   /**
@@ -767,15 +1228,26 @@ export class MatchmakingService {
    *
    * RANDOM tries to pair ready teams playing the same game type, CLAN searches
    * for another clan playing the same game type and schedules a timeout
-   * fallback, and CUSTOM starts directly from room settings.
+   * fallback.
    */
   private async processReadyInvite(invite: MatchmakingInvite) {
     if (invite.status !== InviteStatus.READY) return invite;
 
     if (invite.matchType === MatchType.RANDOM) {
       const queuedInvite = await this.enqueueReadyInvite(invite);
-      const match = await this.tryCreateRandomMatch(invite.gameType);
-      if (!match) return queuedInvite;
+      if (queuedInvite.status !== InviteStatus.SEARCHING) return queuedInvite;
+      const match = await this.tryCreateRandomMatch(
+        invite.gameType,
+        invite.teamSize,
+      );
+      if (!match) {
+        await this.queue.scheduleRandomOpponentTimeout(
+          queuedInvite.id,
+          this.RANDOM_OPPONENT_TIMEOUT_S,
+        );
+
+        return queuedInvite;
+      }
 
       const [processedInvite] = await this.readInvite(invite.id);
 
@@ -784,6 +1256,7 @@ export class MatchmakingService {
 
     if (invite.matchType === MatchType.CLAN) {
       const queuedInvite = await this.enqueueReadyInvite(invite);
+      if (queuedInvite.status !== InviteStatus.QUEUED) return queuedInvite;
       const match = await this.tryCreateClanMatch(queuedInvite);
       if (match) {
         const [processedInvite] = await this.readInvite(invite.id);
@@ -799,16 +1272,6 @@ export class MatchmakingService {
       return queuedInvite;
     }
 
-    if (invite.matchType === MatchType.CUSTOM) {
-      const match = await this.createCustomMatch(invite);
-      await this.markInviteMatched(invite, match.id);
-      await this.notifyMatchPlayers(match);
-
-      const [processedInvite] = await this.readInvite(invite.id);
-
-      return processedInvite ?? invite;
-    }
-
     return invite;
   }
 
@@ -818,18 +1281,33 @@ export class MatchmakingService {
    */
   private async enqueueReadyInvite(invite: MatchmakingInvite) {
     const queueKey = this.queueKey(invite.matchType, invite.gameType);
+    const now = new Date().toISOString();
+    const isRandomSearch = invite.matchType === MatchType.RANDOM;
     const queuedInvite: MatchmakingInvite = {
       ...invite,
-      status: InviteStatus.QUEUED,
-      updatedAt: new Date().toISOString(),
+      status: isRandomSearch ? InviteStatus.SEARCHING : InviteStatus.QUEUED,
+      stateVersion: invite.stateVersion + 1,
+      updatedAt: now,
+      searchStartedAt: isRandomSearch ? now : invite.searchStartedAt,
     };
-    const queuedInviteIds = await this.redisService.lrange(queueKey, 0, -1);
+    const claimed = await this.redisService.compareAndSetMany([
+      {
+        key: this.inviteKey(invite.id),
+        expectedValue: JSON.stringify(invite),
+        value: JSON.stringify(queuedInvite),
+        ttlS: this.INVITE_TTL_S,
+      },
+    ]);
+    if (!claimed) {
+      const [latestInvite] = await this.readInvite(invite.id);
+      return latestInvite ?? invite;
+    }
 
+    const queuedInviteIds = await this.redisService.lrange(queueKey, 0, -1);
     if (!queuedInviteIds.includes(invite.id)) {
       await this.redisService.rpush(queueKey, invite.id);
     }
 
-    await this.saveInvite(queuedInvite);
     await this.notifyInvitePlayers(queuedInvite);
 
     return queuedInvite;
@@ -839,24 +1317,27 @@ export class MatchmakingService {
    * Pairs the first two valid RANDOM invites for one game type into an active
    * match.
    */
-  private async tryCreateRandomMatch(gameType: number) {
+  private async tryCreateRandomMatch(gameType: number, teamSize: 1 | 2) {
     const queuedInvites = await this.getValidQueuedInvites(
       MatchType.RANDOM,
       gameType,
     );
-    if (queuedInvites.length < 2) return null;
 
-    const [firstInvite, secondInvite] = queuedInvites;
-    const match = await this.createActiveMatch(firstInvite, secondInvite);
+    const compatibleInvites = queuedInvites.filter(
+      (invite) => invite.teamSize === teamSize,
+    );
 
-    await Promise.all([
-      this.markInviteMatched(firstInvite, match.id),
-      this.markInviteMatched(secondInvite, match.id),
-      this.removeInviteFromQueue(firstInvite),
-      this.removeInviteFromQueue(secondInvite),
-    ]);
+    if (compatibleInvites.length < 2) return null;
 
-    await this.notifyMatchPlayers(match);
+    const [firstInvite, secondInvite] = compatibleInvites;
+    const match = await this.attachMatchSnapshots(
+      this.buildActiveMatch(firstInvite, secondInvite),
+    );
+    const claimed = await this.claimInvitesForMatch(
+      [firstInvite, secondInvite],
+      match,
+    );
+    if (!claimed) return null;
 
     return match;
   }
@@ -875,7 +1356,8 @@ export class MatchmakingService {
         candidate.id !== invite.id &&
         candidate.clanId &&
         invite.clanId &&
-        candidate.clanId !== invite.clanId,
+        candidate.clanId !== invite.clanId &&
+        candidate.teamSize === invite.teamSize,
     );
 
     if (!opponent) return null;
@@ -922,6 +1404,191 @@ export class MatchmakingService {
   }
 
   /**
+   * Ends a RANDOM human-opponent search without creating a bot match.
+   * A compatible human is checked once more before a pending bot offer is
+   * exposed to the player.
+   */
+  async handleRandomOpponentTimeout(inviteId: string) {
+    const [invite] = await this.readInvite(inviteId);
+    if (!invite) return;
+    if (invite.matchType !== MatchType.RANDOM) return;
+    if (invite.status !== InviteStatus.SEARCHING) return;
+
+    const randomMatch = await this.tryCreateRandomMatch(
+      invite.gameType,
+      invite.teamSize,
+    );
+    if (randomMatch) return;
+
+    const [latestInvite] = await this.readInvite(inviteId);
+    if (!latestInvite) return;
+    if (latestInvite.status !== InviteStatus.SEARCHING) return;
+
+    const now = new Date().toISOString();
+    const offeredInvite: MatchmakingInvite = {
+      ...latestInvite,
+      status: InviteStatus.BOT_OFFERED,
+      stateVersion: latestInvite.stateVersion + 1,
+      botOfferCreatedAt: now,
+      updatedAt: now,
+    };
+
+    const offered = await this.redisService.compareAndSetMany([
+      {
+        key: this.inviteKey(latestInvite.id),
+        expectedValue: JSON.stringify(latestInvite),
+        value: JSON.stringify(offeredInvite),
+        ttlS: this.INVITE_TTL_S,
+      },
+    ]);
+    if (!offered) return;
+
+    await this.removeInviteFromQueue(latestInvite);
+    await this.notifyInvitePlayers(offeredInvite);
+    await this.notifier.botOpponentOffered(
+      offeredInvite.ownerPlayerId,
+      this.toBotOfferDto(offeredInvite),
+    );
+  }
+
+  /**
+   * Accepts a pending RANDOM bot offer and creates one human-versus-bot match.
+   * A repeated request returns the match already linked to the invite.
+   */
+  async acceptRandomBotOffer(
+    inviteId: string,
+    playerId: string,
+  ): Promise<IServiceReturn<MatchmakingMatchDto>> {
+    const [invite, inviteErrors] = await this.readInvite(inviteId);
+    if (inviteErrors) return [null, inviteErrors];
+
+    const accessErrors = this.validateRandomBotOfferOwner(invite, playerId);
+    if (accessErrors) return [null, accessErrors];
+
+    if (
+      invite.status === InviteStatus.MATCHED &&
+      invite.botOfferCreatedAt &&
+      invite.matchId
+    ) {
+      const [existingMatch, matchErrors] = await this.readMatch(invite.matchId);
+      if (matchErrors) return [null, matchErrors];
+
+      return [this.toMatchDto(existingMatch), null];
+    }
+
+    if (invite.status !== InviteStatus.BOT_OFFERED) {
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'status',
+            value: invite.status,
+            message: 'The room does not have a pending bot opponent offer.',
+          }),
+        ],
+      ];
+    }
+
+    const match = await this.attachMatchSnapshots(
+      this.buildRandomBotMatch(invite),
+    );
+    const claimed = await this.claimInvitesForMatch([invite], match);
+    if (!claimed) {
+      const [latestInvite, latestErrors] = await this.readInvite(inviteId);
+      if (latestErrors) return [null, latestErrors];
+      if (
+        latestInvite.status === InviteStatus.MATCHED &&
+        latestInvite.botOfferCreatedAt &&
+        latestInvite.matchId
+      ) {
+        const [existingMatch, matchErrors] = await this.readMatch(
+          latestInvite.matchId,
+        );
+        if (matchErrors) return [null, matchErrors];
+
+        return [this.toMatchDto(existingMatch), null];
+      }
+
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'status',
+            value: latestInvite.status,
+            message: 'The bot opponent offer has already been consumed.',
+          }),
+        ],
+      ];
+    }
+
+    return [this.toMatchDto(match), null];
+  }
+
+  /**
+   * Declines a pending RANDOM bot offer without creating a match. Repeating a
+   * successful decline is a no-op.
+   */
+  async declineRandomBotOffer(
+    inviteId: string,
+    playerId: string,
+  ): Promise<IServiceReturn<void>> {
+    const [invite, inviteErrors] = await this.readInvite(inviteId);
+    if (inviteErrors) return [null, inviteErrors];
+
+    const accessErrors = this.validateRandomBotOfferOwner(invite, playerId);
+    if (accessErrors) return [null, accessErrors];
+
+    if (invite.status === InviteStatus.CANCELLED) return [null, null];
+
+    if (invite.status !== InviteStatus.BOT_OFFERED) {
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'status',
+            value: invite.status,
+            message: 'The room does not have a pending bot opponent offer.',
+          }),
+        ],
+      ];
+    }
+
+    return this.cancelInvite(inviteId, playerId);
+  }
+
+  private validateRandomBotOfferOwner(
+    invite: MatchmakingInvite,
+    playerId: string,
+  ) {
+    if (invite.ownerPlayerId !== playerId) {
+      return [
+        new ServiceError({
+          reason: SEReason.NOT_AUTHORIZED,
+          field: 'playerId',
+          value: playerId,
+          message: 'Only the room owner can respond to the bot offer.',
+        }),
+      ];
+    }
+
+    if (invite.matchType !== MatchType.RANDOM) {
+      return [
+        new ServiceError({
+          reason: SEReason.NOT_ALLOWED,
+          field: 'matchType',
+          value: invite.matchType,
+          message: 'Bot opponent offers are only available for RANDOM rooms.',
+        }),
+      ];
+    }
+
+    return null;
+  }
+
+  /**
    * Loads queued invite ids, drops stale entries, and returns still-READY invites.
    */
   private async getValidQueuedInvites(matchType: MatchType, gameType: number) {
@@ -941,7 +1608,10 @@ export class MatchmakingService {
       const isValid =
         invite.matchType === matchType &&
         invite.gameType === gameType &&
-        invite.status === InviteStatus.QUEUED;
+        invite.status ===
+          (matchType === MatchType.RANDOM
+            ? InviteStatus.SEARCHING
+            : InviteStatus.QUEUED);
       if (!isValid) {
         await this.redisService.lrem(queueKey, 0, inviteId);
         continue;
@@ -961,6 +1631,20 @@ export class MatchmakingService {
     secondInvite: MatchmakingInvite,
     matchType = MatchType.RANDOM,
   ) {
+    const match = await this.attachMatchSnapshots(
+      this.buildActiveMatch(firstInvite, secondInvite, matchType),
+    );
+
+    await this.saveActiveMatch(match);
+
+    return match;
+  }
+
+  private buildActiveMatch(
+    firstInvite: MatchmakingInvite,
+    secondInvite: MatchmakingInvite,
+    matchType = MatchType.RANDOM,
+  ): ActiveMatch {
     const now = new Date().toISOString();
     const match: ActiveMatch = {
       id: new Types.ObjectId().toString(),
@@ -975,9 +1659,62 @@ export class MatchmakingService {
       startedAt: now,
     };
 
-    await this.saveActiveMatch(match);
-
     return match;
+  }
+
+  /**
+   * Atomically consumes one or more invites and persists the match plus its
+   * real-player reverse indexes. Only one competing assignment can win.
+   */
+  private async claimInvitesForMatch(
+    invites: MatchmakingInvite[],
+    match: ActiveMatch,
+  ) {
+    const now = new Date().toISOString();
+    const matchedInvites = invites.map(
+      (invite): MatchmakingInvite => ({
+        ...invite,
+        status: InviteStatus.MATCHED,
+        stateVersion: invite.stateVersion + 1,
+        matchId: match.id,
+        updatedAt: now,
+      }),
+    );
+    const claimed = await this.redisService.compareAndSetMany([
+      ...invites.map((invite, index) => ({
+        key: this.inviteKey(invite.id),
+        expectedValue: JSON.stringify(invite),
+        value: JSON.stringify(matchedInvites[index]),
+        ttlS: this.INVITE_TTL_S,
+      })),
+      {
+        key: this.matchKey(match.id),
+        expectedValue: null,
+        value: JSON.stringify(match),
+      },
+      ...this.getRealPlayerIds(match).map((playerId) => ({
+        key: this.playerMatchKey(playerId),
+        expectedValue: null,
+        value: match.id,
+      })),
+    ]);
+    if (!claimed) return false;
+
+    await Promise.all([
+      ...invites.map((invite) => this.removeInviteFromQueue(invite)),
+      ...this.getRealPlayerIds(match).map((playerId) =>
+        this.redisService.delete(this.playerInviteKey(playerId)),
+      ),
+    ]);
+    await Promise.allSettled(
+      invites.map((invite) => this.cancelOpponentTimeout(invite)),
+    );
+    await Promise.all(
+      matchedInvites.map((invite) => this.notifyInvitePlayers(invite)),
+    );
+    await this.notifyMatchPlayers(match);
+
+    return true;
   }
 
   /**
@@ -998,7 +1735,28 @@ export class MatchmakingService {
       startedAt: now,
     };
 
+    await this.attachMatchSnapshots(match);
     await this.saveActiveMatch(match);
+    return match;
+  }
+
+  /**
+   * Creates the 1v1 RANDOM match selected by an accepted bot offer.
+   */
+  private buildRandomBotMatch(invite: MatchmakingInvite): ActiveMatch {
+    const now = new Date().toISOString();
+    const match: ActiveMatch = {
+      id: new Types.ObjectId().toString(),
+      matchType: MatchType.RANDOM,
+      gameType: invite.gameType,
+      status: MatchStatus.ACTIVE,
+      teamSize: 1,
+      teams: [
+        this.createTeam(invite, TeamSide.A),
+        this.createBotTeam(invite.id, TeamSide.B, 1),
+      ],
+      startedAt: now,
+    };
 
     return match;
   }
@@ -1020,9 +1778,7 @@ export class MatchmakingService {
       startedAt: now,
     };
 
-    await this.saveActiveMatch(match);
-
-    return match;
+    return this.attachMatchSnapshots(match);
   }
 
   /**
@@ -1031,7 +1787,14 @@ export class MatchmakingService {
   private createCustomTeams(
     invite: MatchmakingInvite,
   ): [MatchmakingTeam, MatchmakingTeam] {
-    const participants = this.getInviteParticipants(invite);
+    const room = this.withCustomPositions(invite);
+    const participants = this.getInviteParticipants(room).sort((a, b) => {
+      const position = (participant: MatchmakingParticipant) =>
+        this.isBotParticipant(participant)
+          ? participant.position!
+          : room.playerPositions![participant.playerId];
+      return position(a) - position(b);
+    });
     const teamA = participants.slice(0, invite.teamSize);
     const teamB = participants.slice(invite.teamSize, invite.teamSize * 2);
 
@@ -1085,12 +1848,81 @@ export class MatchmakingService {
   }
 
   /**
+   * Captures stable player and clan presentation at match creation time.
+   *
+   * Player-level clan snapshots are recorded for every match type. The
+   * team-level clan snapshot remains the clan represented by a CLAN match side
+   * and is therefore kept separate from each player's current membership.
+   */
+  private async attachMatchSnapshots(match: ActiveMatch): Promise<ActiveMatch> {
+    const playerIds = this.getRealPlayerIds(match);
+    const playerSnapshots = await Promise.all(
+      playerIds.map(async (playerId) => {
+        const [player, playerErrors] =
+          await this.playerService.getPlayerById(playerId);
+        if (!player || playerErrors) {
+          throw new Error(
+            `Cannot create matchmaking snapshot for player ${playerId}`,
+          );
+        }
+        return {
+          playerId,
+          displayName: player.name,
+          clanId: player?.clan_id?.toString(),
+        };
+      }),
+    );
+    const playerSnapshotMap = new Map(
+      playerSnapshots.map((snapshot) => [snapshot.playerId, snapshot]),
+    );
+
+    const clanIds = Array.from(
+      new Set(
+        [
+          ...match.teams.map((team) => team.clanId),
+          ...playerSnapshots.map((snapshot) => snapshot.clanId),
+        ].filter((clanId): clanId is string => Boolean(clanId)),
+      ),
+    );
+    const clans = await Promise.all(
+      clanIds.map(async (clanId): Promise<MatchmakingClanSnapshot> => {
+        const [clan] = await this.clanService.readOneById(clanId);
+        return {
+          clanId,
+          name: clan?.name,
+          tag: clan?.tag,
+        };
+      }),
+    );
+    const clanSnapshotMap = new Map(clans.map((clan) => [clan.clanId, clan]));
+
+    for (const team of match.teams) {
+      team.clan = team.clanId ? clanSnapshotMap.get(team.clanId) : undefined;
+      team.participants = team.participants.map((participant) => {
+        if (this.isBotParticipant(participant)) return participant;
+
+        const playerSnapshot = playerSnapshotMap.get(participant.playerId);
+        return {
+          ...participant,
+          displayName: playerSnapshot?.displayName ?? participant.playerId,
+          clan: playerSnapshot?.clanId
+            ? clanSnapshotMap.get(playerSnapshot.clanId)
+            : undefined,
+        };
+      });
+    }
+
+    return match;
+  }
+
+  /**
    * Marks an invite as consumed by a match and notifies its real players.
    */
   private async markInviteMatched(invite: MatchmakingInvite, matchId: string) {
     const matchedInvite: MatchmakingInvite = {
       ...invite,
       status: InviteStatus.MATCHED,
+      stateVersion: invite.stateVersion + 1,
       matchId,
       updatedAt: new Date().toISOString(),
     };
@@ -1110,6 +1942,22 @@ export class MatchmakingService {
       0,
       invite.id,
     );
+  }
+
+  private async cancelOpponentTimeout(invite: MatchmakingInvite) {
+    try {
+      if (invite.matchType === MatchType.RANDOM) {
+        await this.queue.cancelRandomOpponentTimeout(invite.id);
+        return;
+      }
+
+      if (invite.matchType === MatchType.CLAN) {
+        await this.queue.cancelClanOpponentTimeout(invite.id);
+      }
+    } catch {
+      // State validation in each worker remains the authoritative fallback when
+      // BullMQ cannot remove an already active or otherwise unavailable job.
+    }
   }
 
   /**
@@ -1135,11 +1983,17 @@ export class MatchmakingService {
   /**
    * Sends per-player match-found events after a match is created.
    */
-  private async notifyMatchPlayers(match: ActiveMatch) {
+  private async notifyMatchPlayers(match: ActiveMatch, photonHostId?: string) {
     const matchDto = await this.toMqttMatchDto(match);
     await Promise.all(
       this.getRealPlayerIds(match).map((playerId) =>
-        this.notifier.matchFound(playerId, matchDto),
+        playerId === photonHostId
+          ? this.notifier.matchFound(
+              playerId,
+              matchDto,
+              MqttNotificationType.CUSTOM_MATCH_READY,
+            )
+          : this.notifier.matchFound(playerId, matchDto),
       ),
     );
   }
@@ -1153,23 +2007,189 @@ export class MatchmakingService {
   }
 
   /**
-   * Updates personal battlePoints leaderboards for all modes and clan
-   * battlePoints leaderboards for CLAN matches only.
+   * Atomically inserts permanent history and applies Mongo-backed rewards once.
+   * Redis and MQTT state are updated only after this transaction commits.
    */
-  private async updateLeaderboardsForFinishedMatch(match: ActiveMatch) {
-    const playerErrors =
-      await this.updatePlayerLeaderboardForFinishedMatch(match);
+  private async persistFinishedMatchAndRewards(
+    match: ActiveMatch,
+    rewardEligibility: MatchRewardEligibility,
+  ): Promise<PersistedMatchRewards> {
+    const history = this.toMatchHistory(match, rewardEligibility);
+    const noRewards: PersistedMatchRewards = {
+      rewardsApplied: false,
+      packageRaceBattleReward: null,
+    };
+
+    return this.connection.transaction(async (session) => {
+      const historyResult = await this.matchHistoryModel.updateOne(
+        { matchId: match.id },
+        { $setOnInsert: history },
+        { upsert: true, session },
+      );
+
+      if (historyResult.upsertedCount !== 1) return noRewards;
+
+      if (!rewardEligibility.eligible) {
+        const [packageRaceBattleReward, packageRaceErrors] =
+          await this.packageRaceBattleRewarder.rewardTeams(match, session);
+        if (packageRaceErrors)
+          throw new MatchRewardUpdateError(packageRaceErrors);
+
+        return { rewardsApplied: false, packageRaceBattleReward };
+      }
+
+      const claimResult = await this.rewardClaimModel.updateOne(
+        { battleId: match.id },
+        {
+          $setOnInsert: {
+            battleId: match.id,
+            matchType: match.matchType,
+            winningSide: match.result.winningSide,
+            finishedAt: new Date(match.finishedAt),
+          },
+        },
+        { upsert: true, session },
+      );
+
+      if (claimResult.upsertedCount !== 1) return noRewards;
+
+      await this.playerLeaderboardWinService.recordAcceptedPlayerWin(
+        match,
+        session,
+      );
+      await this.clanLeaderboardWinService.recordAcceptedClanWin(
+        match,
+        session,
+      );
+
+      const leaderboardErrors = await this.updateLeaderboardsForFinishedMatch(
+        match,
+        session,
+      );
+      if (leaderboardErrors)
+        throw new MatchRewardUpdateError(leaderboardErrors);
+
+      return { rewardsApplied: true, packageRaceBattleReward: null };
+    });
+  }
+
+  private toMatchHistory(
+    match: ActiveMatch,
+    rewardEligibility: MatchRewardEligibility,
+  ): MatchmakingMatchHistory {
+    const hasBots = match.teams.some((team) =>
+      team.participants.some((participant) => participant.isBot),
+    );
+    const hasMixedTeam = match.teams.some((team) => {
+      const hasTeamBots = team.participants.some(
+        (participant) => participant.isBot,
+      );
+      const hasTeamPlayers = team.participants.some(
+        (participant) => !participant.isBot,
+      );
+      return hasTeamBots && hasTeamPlayers;
+    });
+    const opponentType = hasMixedTeam
+      ? MatchmakingOpponentType.MIXED
+      : hasBots
+        ? MatchmakingOpponentType.BOT
+        : MatchmakingOpponentType.HUMAN;
+
+    const teams = match.teams.map((team) => {
+      if (!team.side) throw new Error('Finished match team side is required');
+
+      return {
+        side: team.side,
+        clan: team.clan ?? (team.clanId ? { clanId: team.clanId } : undefined),
+        participants: team.participants.map((participant) => {
+          if (this.isBotParticipant(participant)) {
+            return {
+              isBot: true,
+              botId: participant.botId,
+              displayName: participant.displayName,
+            };
+          }
+
+          return {
+            isBot: false,
+            playerId: participant.playerId,
+            displayName: participant.displayName ?? participant.playerId,
+            clan: participant.clan,
+          };
+        }),
+      };
+    }) as MatchmakingMatchHistory['teams'];
+
+    const rewards = rewardEligibility.eligible
+      ? match.teams.flatMap((team) => {
+          const outcome = this.getTeamOutcome(team, match.result.winningSide);
+          const battlePoints = this.getBattlePointsForOutcome(
+            outcome,
+            match.matchType,
+          );
+
+          return this.getTeamPlayerIds(team).map((playerId) => ({
+            playerId,
+            outcome: MatchmakingParticipantOutcome[outcome],
+            battlePoints,
+            statistics: {
+              playedBattles: 1,
+              wonBattles: outcome === 'WIN' ? 1 : 0,
+            },
+          }));
+        })
+      : [];
+
+    return {
+      matchId: match.id,
+      matchType: match.matchType,
+      gameType: match.gameType,
+      teamSize: match.teamSize,
+      opponentType,
+      teams,
+      startedAt: new Date(match.startedAt),
+      battleStartedAt: match.battleStartedAt
+        ? new Date(match.battleStartedAt)
+        : undefined,
+      finishedAt: new Date(match.finishedAt),
+      result: {
+        winningSide: match.result.winningSide,
+        finishReason: match.result.finishReason,
+        teamScores: match.result.teamScores,
+      },
+      rewards,
+      rewardStatus: rewardEligibility.eligible
+        ? MatchmakingRewardStatus.APPLIED
+        : MatchmakingRewardStatus.NOT_ELIGIBLE,
+      createdAt: new Date(),
+    };
+  }
+
+  private async updateLeaderboardsForFinishedMatch(
+    match: ActiveMatch,
+    session?: ClientSession,
+  ) {
+    const playerErrors = await this.updatePlayerLeaderboardForFinishedMatch(
+      match,
+      session,
+    );
     if (playerErrors) return playerErrors;
 
     if (match.matchType !== MatchType.CLAN) return null;
 
-    const clanErrors = await this.updateClanLeaderboardForFinishedMatch(match);
+    const clanErrors = await this.updateClanLeaderboardForFinishedMatch(
+      match,
+      session,
+    );
     if (clanErrors) return clanErrors;
 
     return null;
   }
 
-  private async updatePlayerLeaderboardForFinishedMatch(match: ActiveMatch) {
+  private async updatePlayerLeaderboardForFinishedMatch(
+    match: ActiveMatch,
+    session?: ClientSession,
+  ) {
     for (const team of match.teams) {
       const outcome = this.getTeamOutcome(team, match.result.winningSide);
       const battlePoints = this.getBattlePointsForOutcome(
@@ -1191,6 +2211,7 @@ export class MatchmakingService {
         const [, updateErrors] = await this.playerService.updatePlayerById(
           playerId,
           { $inc: increment },
+          session,
         );
         if (updateErrors) return updateErrors;
       }
@@ -1199,9 +2220,12 @@ export class MatchmakingService {
     return null;
   }
 
-  private async updateClanLeaderboardForFinishedMatch(match: ActiveMatch) {
+  private async updateClanLeaderboardForFinishedMatch(
+    match: ActiveMatch,
+    session?: ClientSession,
+  ) {
     for (const team of match.teams) {
-      if (!team.clanId) continue;
+      if (!team.clanId || this.getTeamPlayerIds(team).length === 0) continue;
 
       const outcome = this.getTeamOutcome(team, match.result.winningSide);
       const battlePoints = this.getBattlePointsForOutcome(
@@ -1213,6 +2237,7 @@ export class MatchmakingService {
         await this.clanService.basicService.updateOneById<UpdateQuery<Clan>>(
           team.clanId,
           update,
+          { session },
         );
       if (updateErrors) return updateErrors;
     }
@@ -1220,10 +2245,13 @@ export class MatchmakingService {
     return null;
   }
 
-  private async emitDailyTaskEventsForFinishedMatch(match: ActiveMatch) {
+  private async emitDailyTaskEventsForFinishedMatch(
+    match: ActiveMatch,
+    humanParticipantIds: string[],
+  ) {
     const needsClanReward = match.matchType === MatchType.CLAN;
 
-    for (const playerId of this.getRealPlayerIds(match)) {
+    for (const playerId of humanParticipantIds) {
       await this.tryEmitDailyTaskEvent(
         playerId,
         ServerTaskName.PLAY_A_BATTLE,
@@ -1310,6 +2338,66 @@ export class MatchmakingService {
   }
 
   /**
+   * Reads transient match state first and falls back to permanent history.
+   * This keeps finish retries idempotent after the Redis finished-match TTL.
+   */
+  private async readMatchForFinish(
+    matchId: string,
+  ): Promise<IServiceReturn<ActiveMatch>> {
+    const [redisMatch, redisErrors] = await this.readMatch(matchId);
+    if (redisMatch) return [redisMatch, null];
+
+    const history = await this.matchHistoryModel
+      .findOne({ matchId })
+      .lean<MatchmakingMatchHistory>()
+      .exec();
+    if (!history) return [null, redisErrors];
+
+    return [this.fromMatchHistory(history), null];
+  }
+
+  private fromMatchHistory(history: MatchmakingMatchHistory): ActiveMatch {
+    const teams = history.teams.map((team) => ({
+      side: team.side,
+      clanId: team.clan?.clanId,
+      clan: team.clan,
+      participants: team.participants.map((participant) =>
+        participant.isBot
+          ? {
+              botId: participant.botId!,
+              displayName: participant.displayName,
+              isBot: true as const,
+            }
+          : {
+              playerId: participant.playerId!,
+              displayName: participant.displayName,
+              clan: participant.clan,
+              isBot: false as const,
+            },
+      ),
+    })) as [MatchmakingTeam, MatchmakingTeam];
+
+    return {
+      id: history.matchId,
+      matchType: history.matchType,
+      gameType: history.gameType,
+      status: MatchStatus.FINISHED,
+      teamSize: history.teamSize,
+      teams,
+      startedAt: new Date(history.startedAt).toISOString(),
+      battleStartedAt: history.battleStartedAt
+        ? new Date(history.battleStartedAt).toISOString()
+        : undefined,
+      finishedAt: new Date(history.finishedAt).toISOString(),
+      result: {
+        winningSide: history.result.winningSide,
+        finishReason: history.result.finishReason,
+        teamScores: history.result.teamScores,
+      },
+    };
+  }
+
+  /**
    * Re-saves a completed match and keeps per-player match lookups available
    * for the shorter finished-match TTL.
    */
@@ -1344,15 +2432,40 @@ export class MatchmakingService {
     playerId: string,
     body: CreateMatchmakingInviteDto,
   ) {
-    if (body.matchType !== MatchType.CUSTOM && body.teamSize !== undefined) {
-      return [
-        new ServiceError({
-          reason: SEReason.NOT_ALLOWED,
-          field: 'teamSize',
-          value: body.teamSize,
-          message: 'Only CUSTOM invites may define teamSize.',
-        }),
-      ];
+    if (body.matchType === MatchType.RANDOM) {
+      if (body.teamSize !== undefined && body.teamSize !== 1) {
+        return [
+          new ServiceError({
+            reason: SEReason.VALIDATION,
+            field: 'teamSize',
+            value: body.teamSize,
+            message: 'RANDOM matchmaking only supports 1v1 matches.',
+          }),
+        ];
+      }
+
+      if (body.allowBots === true) {
+        return [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'allowBots',
+            value: body.allowBots,
+            message:
+              'RANDOM matchmaking does not support bot-filled player teams.',
+          }),
+        ];
+      }
+
+      if (body.automaticInvite) {
+        return [
+          new ServiceError({
+            reason: SEReason.NOT_ALLOWED,
+            field: 'automaticInvite',
+            value: body.automaticInvite,
+            message: 'RANDOM matchmaking does not support automatic invites.',
+          }),
+        ];
+      }
     }
 
     if (body.matchType === MatchType.CUSTOM && !body.roomId) {
@@ -1562,7 +2675,9 @@ export class MatchmakingService {
     if (
       invite.status === InviteStatus.CANCELLED ||
       invite.status === InviteStatus.MATCHED ||
-      invite.status === InviteStatus.QUEUED
+      invite.status === InviteStatus.QUEUED ||
+      invite.status === InviteStatus.SEARCHING ||
+      invite.status === InviteStatus.BOT_OFFERED
     ) {
       return [
         null,
@@ -1620,7 +2735,9 @@ export class MatchmakingService {
     if (
       invite.status === InviteStatus.CANCELLED ||
       invite.status === InviteStatus.MATCHED ||
-      invite.status === InviteStatus.QUEUED
+      invite.status === InviteStatus.QUEUED ||
+      invite.status === InviteStatus.SEARCHING ||
+      invite.status === InviteStatus.BOT_OFFERED
     ) {
       return [
         new ServiceError({
@@ -1747,11 +2864,15 @@ export class MatchmakingService {
    * Recomputes bot fillers and OPEN/READY status after create or join changes.
    */
   private recalculateInvite(invite: MatchmakingInvite): MatchmakingInvite {
+    if (invite.matchType === MatchType.CUSTOM) {
+      invite = this.withCustomPositions(invite);
+    }
     const capacity = this.getInviteCapacity(invite);
     const playerSlots = Math.max(capacity - invite.players.length, 0);
-    const bots = !invite.allowBots
-      ? invite.bots.slice(0, playerSlots)
-      : this.createBots(invite.id, playerSlots);
+    const bots =
+      invite.matchType === MatchType.CUSTOM || !invite.allowBots
+        ? invite.bots.slice(0, playerSlots)
+        : this.createBots(invite.id, playerSlots);
     const participantCount = invite.players.length + bots.length;
     const status =
       participantCount >= capacity ? InviteStatus.READY : InviteStatus.OPEN;
@@ -1768,12 +2889,104 @@ export class MatchmakingService {
   }
 
   private makeRoomForPlayer(invite: MatchmakingInvite): MatchmakingInvite {
+    if (invite.matchType === MatchType.CUSTOM) {
+      invite = this.withCustomPositions(invite);
+    }
     if (!this.isInviteFull(invite) || invite.bots.length === 0) return invite;
 
     return {
       ...invite,
       bots: invite.bots.slice(0, -1),
     };
+  }
+
+  /** Assigns slots to older Redis rooms and to newly joined players. */
+  private withCustomPositions(invite: MatchmakingInvite): MatchmakingInvite {
+    const freePositions = new Set(
+      Array.from({ length: invite.teamSize * 2 }, (_, position) => position),
+    );
+    const playerPositions: Record<string, number> = {};
+    for (const playerId of invite.players) {
+      const position = invite.playerPositions?.[playerId];
+      if (position !== undefined && freePositions.delete(position)) {
+        playerPositions[playerId] = position;
+      }
+    }
+    const bots = invite.bots.map((bot) => ({
+      ...bot,
+      position:
+        bot.position !== undefined && freePositions.delete(bot.position)
+          ? bot.position
+          : undefined,
+    }));
+    const takePosition = () => {
+      const position = freePositions.values().next().value;
+      if (position !== undefined) freePositions.delete(position);
+      return position;
+    };
+    for (const playerId of invite.players) {
+      if (playerPositions[playerId] !== undefined) continue;
+      const position = takePosition();
+      if (position !== undefined) playerPositions[playerId] = position;
+    }
+    for (const bot of bots) {
+      bot.position ??= takePosition();
+    }
+    return {
+      ...invite,
+      bots,
+      playerPositions,
+      readyPlayerIds: (invite.readyPlayerIds ?? []).filter((playerId) =>
+        invite.players.includes(playerId),
+      ),
+    };
+  }
+
+  private async updateCustomInvite(
+    previous: MatchmakingInvite,
+    next: MatchmakingInvite,
+    match?: ActiveMatch,
+  ) {
+    next.stateVersion = previous.stateVersion + 1;
+    const matchEntries = match
+      ? [
+          {
+            key: this.matchKey(match.id),
+            expectedValue: null,
+            value: JSON.stringify(match),
+          },
+          ...(await Promise.all(
+            previous.players.map(async (playerId) => {
+              const key = this.playerMatchKey(playerId);
+              return {
+                key,
+                expectedValue: await this.redisService.get(key),
+                value: match.id,
+              };
+            }),
+          )),
+        ]
+      : [];
+    return this.redisService.compareAndSetMany([
+      {
+        key: this.inviteKey(previous.id),
+        expectedValue: JSON.stringify(previous),
+        value: JSON.stringify(next),
+        ttlS: this.INVITE_TTL_S,
+      },
+      ...matchEntries,
+    ]);
+  }
+
+  private customInviteChangedError(inviteId: string) {
+    return [
+      new ServiceError({
+        reason: SEReason.NOT_ALLOWED,
+        field: 'inviteId',
+        value: inviteId,
+        message: 'The room state changed. Please retry.',
+      }),
+    ];
   }
 
   private isInviteFull(invite: MatchmakingInvite) {
@@ -1819,13 +3032,17 @@ export class MatchmakingService {
   }
 
   private resolveTeamSize(body: CreateMatchmakingInviteDto): 1 | 2 {
-    if (body.matchType === MatchType.CUSTOM) return body.teamSize ?? 2;
+    // teamSize is given in the body, if not given teamSize of 1 is used
+    return body.teamSize ?? 1;
+  }
 
-    return 2;
+  private resolveGameType(body: CreateMatchmakingInviteDto) {
+    return body.gameType ?? 1;
   }
 
   private resolveAllowBots(body: CreateMatchmakingInviteDto) {
     if (body.matchType === MatchType.CUSTOM) return body.allowBots ?? false;
+    if (body.matchType === MatchType.RANDOM) return false;
 
     return body.allowBots ?? true;
   }
@@ -1946,6 +3163,9 @@ export class MatchmakingService {
    * Maps internal Redis invite state to the public API shape.
    */
   private toInviteDto(invite: MatchmakingInvite): MatchmakingInviteDto {
+    if (invite.matchType === MatchType.CUSTOM) {
+      invite = this.withCustomPositions(invite);
+    }
     return {
       id: invite.id,
       matchType: invite.matchType,
@@ -1955,13 +3175,31 @@ export class MatchmakingService {
       clanId: invite.clanId,
       roomId: invite.roomId,
       players: invite.players,
+      playerPositions: invite.playerPositions,
+      readyPlayerIds: invite.readyPlayerIds,
       bots: invite.bots,
       teamSize: invite.teamSize,
       allowBots: invite.allowBots,
+      stateVersion: invite.stateVersion,
       createdAt: invite.createdAt,
       updatedAt: invite.updatedAt,
       readyAt: invite.readyAt,
+      searchStartedAt: invite.searchStartedAt,
+      botOfferCreatedAt: invite.botOfferCreatedAt,
+      botOfferExpiresAt: invite.botOfferExpiresAt,
       matchId: invite.matchId,
+    };
+  }
+
+  private toBotOfferDto(invite: MatchmakingInvite) {
+    return {
+      roomId: invite.id,
+      status: invite.status as
+        | InviteStatus.BOT_OFFERED
+        | InviteStatus.CANCELLED,
+      offeredAt: invite.botOfferCreatedAt!,
+      expiresAt: invite.botOfferExpiresAt,
+      updatedAt: invite.updatedAt,
     };
   }
 
@@ -1971,6 +3209,9 @@ export class MatchmakingService {
   private async toRoomDto(
     invite: MatchmakingInvite,
   ): Promise<MatchmakingRoomDto> {
+    if (invite.matchType === MatchType.CUSTOM) {
+      invite = this.withCustomPositions(invite);
+    }
     const playerMap = await this.getMqttPlayerMap(invite.players);
 
     return {
@@ -1984,11 +3225,17 @@ export class MatchmakingService {
         this.getMappedMqttPlayer(playerMap, playerId),
       ),
       bots: invite.bots,
+      playerPositions: invite.playerPositions,
+      readyPlayerIds: invite.readyPlayerIds,
       teamSize: invite.teamSize,
       allowBots: invite.allowBots,
+      stateVersion: invite.stateVersion,
       createdAt: invite.createdAt,
       updatedAt: invite.updatedAt,
       readyAt: invite.readyAt,
+      searchStartedAt: invite.searchStartedAt,
+      botOfferCreatedAt: invite.botOfferCreatedAt,
+      botOfferExpiresAt: invite.botOfferExpiresAt,
     };
   }
 
