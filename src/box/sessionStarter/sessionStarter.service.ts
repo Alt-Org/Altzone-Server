@@ -40,6 +40,7 @@ import {
   BOX_SESSION_DURATION_MS,
   BOX_SESSION_POINTS_PER_MEMBER,
   BOX_SESSION_TASK_COUNT,
+  PACKAGE_RACE_MAX_DURATION_MS,
 } from '../consts/boxSessionConstants';
 import { PackageRaceStatus } from '../packageRace/enum/packageRaceStatus.enum';
 import { PackageRaceTeamResult } from '../packageRace/packageRace.schema';
@@ -165,7 +166,7 @@ export default class SessionStarterService {
         packageRace: {
           status: PackageRaceStatus.ACTIVE,
           startedAt: new Date(now),
-          endsAt: new Date(timeAfterWeek),
+          endsAt: new Date(now + PACKAGE_RACE_MAX_DURATION_MS),
           endedAt: null,
           teams: this.createPackageRaceTeams(clans, clanPlans),
         },
