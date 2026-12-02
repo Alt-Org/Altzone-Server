@@ -16,6 +16,12 @@ import { PlayerSchema } from '../../../player/schemas/player.schema';
 import { ClanSchema } from '../../../clan/clan.schema';
 import { BoxTestingSessionGuard } from '../../../box/auth/boxTestingSession.guard';
 import { ProfileModule } from '../../../profile/profile.module';
+import { SessionSchema } from '../../../session/session.schema';
+import { PlayerModule } from '../../../player/player.module';
+import { ClanModule } from '../../../clan/clan.module';
+import { SessionModule } from '../../../session/session.module';
+import { BoxModule } from '../../../box/box.module';
+import { BoxAuthGuard } from '../../../box/auth/boxAuth.guard';
 
 export default class AuthCommonModule {
   private constructor() {}
@@ -39,8 +45,13 @@ export default class AuthCommonModule {
             { name: ModelName.CLAN, schema: ClanSchema },
             { name: ModelName.BOX, schema: BoxSchema },
             { name: ModelName.GROUP_ADMIN, schema: GroupAdminSchema },
+            { name: ModelName.SESSION, schema: SessionSchema },
           ]),
           ProfileModule,
+          PlayerModule,
+          ClanModule,
+          SessionModule,
+          BoxModule,
         ],
         providers: [
           AuthService,
@@ -48,6 +59,7 @@ export default class AuthCommonModule {
           BoxAuthService,
           AuthServiceProvider,
           BoxTestingSessionGuard,
+          BoxAuthGuard,
         ],
       }).compile();
 

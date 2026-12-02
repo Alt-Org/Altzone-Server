@@ -74,8 +74,9 @@ describe('MQTT notification contract', () => {
       ownerPlayerId: 'player-1',
       players: [{ playerId: 'player-1', name: 'Player 1', avatar: null }],
       bots: [],
-      teamSize: 2 as const,
-      allowBots: true,
+      teamSize: 1 as const,
+      allowBots: false,
+      stateVersion: 1,
       createdAt: '2026-07-06T08:00:00.000Z',
       updatedAt: '2026-07-06T08:00:01.000Z',
     };
@@ -141,6 +142,16 @@ describe('MQTT notification contract', () => {
       'matchmaking',
       MqttNotificationType.MATCH_STARTED,
     );
+
+    await notifier.matchFound(
+      'player-1',
+      { ...match, matchType: MatchType.CUSTOM },
+      MqttNotificationType.CUSTOM_MATCH_READY,
+    );
+    expectLastPayloadToMatchEnvelope(
+      'matchmaking',
+      MqttNotificationType.CUSTOM_MATCH_READY,
+    );
   });
 
   it('wraps voting notifications while preserving the voting payload fields', async () => {
@@ -194,7 +205,7 @@ describe('MQTT notification contract', () => {
 
   it('wraps daily task notifications', () => {
     const notifier = new DailyTaskNotifier();
-    const task = { type: UITaskName.FIND_THE_ROOTS };
+    const task = { type: UITaskName.SPOT_A_CULTURAL_REFERENCE };
 
     notifier.taskReceived('player-1', task);
     expectLastPayloadToMatchEnvelope(

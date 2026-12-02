@@ -10,9 +10,8 @@ export default class UpdatePlayerDtoBuilder {
     uniqueIdentifier: undefined,
     above13: undefined,
     parentalAuth: undefined,
+    isProfilePrivate: undefined,
     currentAvatarId: undefined,
-    clan_id: undefined,
-    clan_idToDelete: undefined,
     battleCharacter_ids: undefined,
     avatar: undefined,
   };
@@ -51,6 +50,11 @@ export default class UpdatePlayerDtoBuilder {
     return this;
   }
 
+  setIsProfilePrivate(isProfilePrivate: boolean) {
+    this.base.isProfilePrivate = isProfilePrivate;
+    return this;
+  }
+
   setCurrentAvatarId(currentAvatarId: number) {
     this.base.currentAvatarId = currentAvatarId;
     return this;
@@ -58,16 +62,6 @@ export default class UpdatePlayerDtoBuilder {
 
   setAvatar(avatar: ModifyAvatarDto) {
     this.base.avatar = avatar;
-    return this;
-  }
-
-  setClanId(clanId: string | ObjectId) {
-    this.base.clan_id = clanId as any;
-    return this;
-  }
-
-  setClanIdToDelete(clanIdToDelete: string | ObjectId) {
-    this.base.clan_idToDelete = clanIdToDelete as any;
     return this;
   }
 

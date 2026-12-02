@@ -9,12 +9,17 @@ import { DailyTaskProgressService } from '../../dailyTasks/dailyTaskProgress.ser
 import { ServerTaskName } from '../../dailyTasks/enum/serverTaskName.enum';
 import { ChatEmotion } from '../../chat/enum/chatEmotion.enum';
 import { ChatResponseType } from '../../chat/enum/chatResponseType.enum';
+import { PlayerRewarder } from '../../rewarder/playerRewarder/playerRewarder.service';
 
-describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
+describe('MESSAGE_YOUR_CLAN Daily Task', () => {
   let service: DailyTasksService;
   let mockModel: any;
+  let commitTransaction: jest.Mock;
+  let notifyProgress: jest.Mock;
 
   beforeEach(async () => {
+    commitTransaction = jest.fn();
+    notifyProgress = jest.fn();
     mockModel = {
       findOne: jest.fn(),
       findOneAndUpdate: jest.fn(),
@@ -33,7 +38,7 @@ describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
           useValue: {
             startSession: jest.fn().mockResolvedValue({
               startTransaction: jest.fn(),
-              commitTransaction: jest.fn(),
+              commitTransaction,
               abortTransaction: jest.fn(),
               endSession: jest.fn(),
               inTransaction: jest.fn().mockReturnValue(true),
@@ -58,7 +63,12 @@ describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
           provide: DailyTaskProgressService,
           useValue: {
             handleProgress: jest.fn().mockResolvedValue([true, null]),
+            notifyProgress,
           },
+        },
+        {
+          provide: PlayerRewarder,
+          useValue: { deductPlayerPoints: jest.fn() },
         },
       ],
     }).compile();
@@ -70,7 +80,7 @@ describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
     it('returns [null, null] when clanId is missing', async () => {
       const [res, err] = await service.handleDailyTaskEvent({
         playerId: 'player-1',
-        serverTaskName: ServerTaskName.FORM_AN_INNER_CONNECTION,
+        serverTaskName: ServerTaskName.MESSAGE_YOUR_CLAN,
         responseType: ChatResponseType.YES,
         emotion: ChatEmotion.JOY,
       });
@@ -82,7 +92,7 @@ describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
     it('returns [null, null] for unsupported response types', async () => {
       const [res, err] = await service.handleDailyTaskEvent({
         playerId: 'player-1',
-        serverTaskName: ServerTaskName.FORM_AN_INNER_CONNECTION,
+        serverTaskName: ServerTaskName.MESSAGE_YOUR_CLAN,
         clanId: 'clan-1',
         responseType: 'INVALID_RESPONSE_TYPE' as any,
         emotion: ChatEmotion.JOY,
@@ -95,7 +105,7 @@ describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
     it('returns [null, null] for invalid emotion values', async () => {
       const [res, err] = await service.handleDailyTaskEvent({
         playerId: 'player-1',
-        serverTaskName: ServerTaskName.FORM_AN_INNER_CONNECTION,
+        serverTaskName: ServerTaskName.MESSAGE_YOUR_CLAN,
         clanId: 'clan-1',
         responseType: ChatResponseType.YES,
         emotion: 9999 as any,
@@ -113,19 +123,16 @@ describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
         clan_id: 'clan-1',
         player_id: 'player-1',
         amountLeft: 2,
-        type: ServerTaskName.FORM_AN_INNER_CONNECTION,
+        type: ServerTaskName.MESSAGE_YOUR_CLAN,
       };
 
-      jest
-        .spyOn(service['basicService'], 'readOne')
-        .mockResolvedValue([mockTask as any, null]);
-      jest
-        .spyOn(service['basicService'], 'updateOne')
-        .mockResolvedValue([true, null]);
+      mockModel.findOneAndUpdate.mockReturnValue({
+        exec: jest.fn().mockResolvedValue({ ...mockTask, amountLeft: 1 }),
+      });
 
       const [res, err] = await service.handleDailyTaskEvent({
         playerId: 'player-1',
-        serverTaskName: ServerTaskName.FORM_AN_INNER_CONNECTION,
+        serverTaskName: ServerTaskName.MESSAGE_YOUR_CLAN,
         clanId: 'clan-1',
         responseType: ChatResponseType.YES,
         emotion: ChatEmotion.JOY,
@@ -136,6 +143,11 @@ describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
       expect(res).toBeDefined();
       expect(res?.status).toBe('advanced');
       expect(res?.needsClanReward).toBe(true);
+      expect(commitTransaction).toHaveBeenCalled();
+      expect(notifyProgress).toHaveBeenCalledWith(res);
+      expect(commitTransaction.mock.invocationCallOrder[0]).toBeLessThan(
+        notifyProgress.mock.invocationCallOrder[0],
+      );
     });
 
     it('successfully completes task when amountLeft reaches 0', async () => {
@@ -144,17 +156,17 @@ describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
         clan_id: 'clan-1',
         player_id: 'player-1',
         amountLeft: 1,
-        type: ServerTaskName.FORM_AN_INNER_CONNECTION,
+        type: ServerTaskName.MESSAGE_YOUR_CLAN,
       };
 
-      jest
-        .spyOn(service['basicService'], 'readOne')
-        .mockResolvedValue([mockTask as any, null]);
+      mockModel.findOneAndUpdate.mockReturnValue({
+        exec: jest.fn().mockResolvedValue({ ...mockTask, amountLeft: 0 }),
+      });
       jest.spyOn(service, 'deleteTask').mockResolvedValue([true as any, null]);
 
       const [res, err] = await service.handleDailyTaskEvent({
         playerId: 'player-1',
-        serverTaskName: ServerTaskName.FORM_AN_INNER_CONNECTION,
+        serverTaskName: ServerTaskName.MESSAGE_YOUR_CLAN,
         clanId: 'clan-1',
         responseType: ChatResponseType.YES,
         emotion: ChatEmotion.JOY,
@@ -173,50 +185,33 @@ describe('FORM_AN_INNER_CONNECTION Daily Task', () => {
       );
     });
 
-    it('returns error when task is not found or owned by another clan', async () => {
-      jest
-        .spyOn(service['basicService'], 'readOne')
-        .mockResolvedValue([
-          null,
-          [{ reason: 'NOT_FOUND', message: 'Task not found' }] as any,
-        ]);
+    it('does not progress a task that is missing or has the wrong type', async () => {
+      mockModel.findOneAndUpdate.mockReturnValue({
+        exec: jest.fn().mockResolvedValue(null),
+      });
 
       const [res, err] = await service.handleDailyTaskEvent({
         playerId: 'player-1',
-        serverTaskName: ServerTaskName.FORM_AN_INNER_CONNECTION,
+        serverTaskName: ServerTaskName.MESSAGE_YOUR_CLAN,
         clanId: 'wrong-clan',
         responseType: ChatResponseType.YES,
         emotion: ChatEmotion.JOY,
       });
 
       expect(res).toBeNull();
-      expect(err).toBeDefined();
+      expect(err).toBeNull();
     });
   });
 
   describe('Failed Persistence', () => {
     it('returns database error when update fails', async () => {
-      const mockTask = {
-        _id: 'task-1',
-        clan_id: 'clan-1',
-        player_id: 'player-1',
-        amountLeft: 2,
-        type: ServerTaskName.FORM_AN_INNER_CONNECTION,
-      };
-
-      jest
-        .spyOn(service['basicService'], 'readOne')
-        .mockResolvedValue([mockTask as any, null]);
-      jest
-        .spyOn(service['basicService'], 'updateOne')
-        .mockResolvedValue([
-          null,
-          [{ reason: 'DATABASE_ERROR', message: 'Write failed' }] as any,
-        ]);
+      mockModel.findOneAndUpdate.mockReturnValue({
+        exec: jest.fn().mockRejectedValue(new Error('Write failed')),
+      });
 
       const [res, err] = await service.handleDailyTaskEvent({
         playerId: 'player-1',
-        serverTaskName: ServerTaskName.FORM_AN_INNER_CONNECTION,
+        serverTaskName: ServerTaskName.MESSAGE_YOUR_CLAN,
         clanId: 'clan-1',
         responseType: ChatResponseType.YES,
         emotion: ChatEmotion.JOY,

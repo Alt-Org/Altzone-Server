@@ -32,6 +32,9 @@ import { TesterAccountService } from './accountClaimer/testerAccount.service';
 import UniqueFieldGenerator from './util/UniqueFieldGenerator';
 import { ItemSchema } from '../clanInventory/item/item.schema';
 import { AuthModule } from '../auth/auth.module';
+import { PackageRaceController } from './packageRace/packageRace.controller';
+import { PackageRaceService } from './packageRace/packageRace.service';
+import PackageRaceNotifier from './packageRace/packageRace.notifier';
 
 @Module({
   imports: [
@@ -48,13 +51,17 @@ import { AuthModule } from '../auth/auth.module';
     ]),
     forwardRef(() => ClanModule),
     forwardRef(() => ChatModule),
-    ProfileModule,
+    forwardRef(() => ProfileModule),
     PlayerModule,
     DailyTasksModule,
-    PlayerModule,
-    AuthModule,
+    forwardRef(() => AuthModule),
   ],
-  controllers: [BoxController, DailyTaskController, AccountClaimerController],
+  controllers: [
+    PackageRaceController,
+    BoxController,
+    DailyTaskController,
+    AccountClaimerController,
+  ],
   providers: [
     BoxService,
     GroupAdminService,
@@ -69,6 +76,8 @@ import { AuthModule } from '../auth/auth.module';
     AccountClaimerService,
     TesterAccountService,
     UniqueFieldGenerator,
+    PackageRaceService,
+    PackageRaceNotifier,
   ],
   exports: [BoxService, GroupAdminGuard, BoxAuthHandler],
 })

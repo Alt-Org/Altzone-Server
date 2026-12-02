@@ -1,7 +1,15 @@
-import { Body, Controller, Inject, Post, Req, Res } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Delete,
+  HttpCode,
+  Inject,
+  Post,
+  Req,
+  Res,
+} from '@nestjs/common';
 import { SignInDto } from './dto/signIn.dto';
 import { AuthService } from './auth.service';
-import { ThrowAuthErrorIfFound } from './decorator/ThrowAuthErrorIfFound.decorator';
 import { NoAuth } from './decorator/NoAuth.decorator';
 import { AUTH_SERVICE } from './constant';
 import BoxAuthService from './box/BoxAuthService';
@@ -15,6 +23,7 @@ import { TokensDto } from './dto/tokens.dto';
 import { Request, Response } from 'express';
 import { TokenName } from './enum/tokenName.enum';
 import { ClientType } from './enum/clientType.enum';
+import { UniformResponse } from '../common/decorator/response/UniformResponse';
 
 @NoAuth()
 @Controller('auth')
@@ -46,12 +55,16 @@ export class AuthController {
   })
   @NoBoxIdFilter()
   @Post('/signIn')
-  @ThrowAuthErrorIfFound()
+  @UniformResponse(ModelName.PROFILE)
   public async signIn(
     @Body() body: SignInDto,
     @Res({ passthrough: true }) response: Response,
   ) {
-    const result = await this.authService.signIn(body.username, body.password);
+    const [result, errors] = await this.authService.signIn(
+      body.username,
+      body.password,
+    );
+    if (errors) return errors;
 
     if (body.clientType === ClientType.WEB) {
       const { accessToken, refreshToken, ...data } = result;
@@ -90,17 +103,19 @@ export class AuthController {
   })
   @NoBoxIdFilter()
   @Post('/refresh')
-  @ThrowAuthErrorIfFound()
+  @UniformResponse(ModelName.PROFILE)
   public async refresh(
     @Req() request: Request,
     @Res({ passthrough: true }) response: Response,
     @Body() body?: RefreshTokenDto,
   ) {
     const refreshToken =
-      body?.refreshToken ?? request.cookies[TokenName.REFRESH_TOKEN];
-    const result = await this.authService.refresh(refreshToken);
+      body?.refreshToken || request.cookies?.[TokenName.REFRESH_TOKEN];
 
-    if (!body.refreshToken) {
+    const [result, errors] = await this.authService.refresh(refreshToken);
+    if (errors) return errors;
+
+    if (!body?.refreshToken) {
       const { accessToken, refreshToken, ...data } = result;
 
       this.authService.setCookies(
@@ -118,22 +133,34 @@ export class AuthController {
   }
 
   /**
-   * Log out of system. Currently browser only.
+   * Log out of system.
    *
-   * clearCookies "deletes" browser cookies by replacing them with expired cookies.
+   * Revokes refresh token in DB. Clears cookies.
    *
-   * @param response - Response sent by browser
+   * @param request - Contains browser cookies
+   * @param body - Optional body containig refresh token
    */
   @ApiResponseDescription({
     success: {
-      status: 201,
+      status: 204,
     },
-    errors: [400],
+    errors: [400, 401],
     hasAuth: false,
   })
   @NoBoxIdFilter()
-  @Post('/logout')
-  public async logout(@Res({ passthrough: true }) response: Response) {
-    this.authService.clearCookies(response);
+  @HttpCode(204)
+  @Delete('/refresh')
+  public async logout(
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+    @Body() body?: RefreshTokenDto,
+  ) {
+    const cookieToken = request.cookies?.[TokenName.REFRESH_TOKEN];
+    const refreshToken = body?.refreshToken || cookieToken;
+
+    const [, errors] = await this.authService.logout(refreshToken);
+    if (errors) return [null, errors];
+
+    if (cookieToken) this.authService.clearCookies(response);
   }
 }

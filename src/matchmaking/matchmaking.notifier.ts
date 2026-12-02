@@ -6,6 +6,7 @@ import {
   MqttNotification,
 } from '../common/service/notificator/type/MqttNotification.type';
 import { MatchmakingMqttMatchDto } from './dto/matchmakingMqttMatch.dto';
+import { MatchmakingBotOfferDto } from './dto/matchmakingBotOffer.dto';
 import { MatchmakingRoomDto } from './dto/matchmakingRoom.dto';
 import { MatchmakingRoomInviteDto } from './dto/matchmakingRoomInvite.dto';
 
@@ -54,13 +55,39 @@ export class MatchmakingNotifier {
   /**
    * Notifies one real player that a match has been created for them.
    */
-  async matchFound(playerId: string, match: MatchmakingMqttMatchDto) {
+  async matchFound(
+    playerId: string,
+    match: MatchmakingMqttMatchDto,
+    type:
+      | MqttNotificationType.MATCH_FOUND
+      | MqttNotificationType.CUSTOM_MATCH_READY = MqttNotificationType.MATCH_FOUND,
+  ) {
     await this.publish(
       `/matchmaking/matches/player/${playerId}`,
+      buildMqttNotification('matchmaking', type, match),
+    );
+  }
+
+  /** Notifies a player that the RANDOM human search produced a bot offer. */
+  async botOpponentOffered(playerId: string, offer: MatchmakingBotOfferDto) {
+    await this.publish(
+      `/matchmaking/rooms/player/${playerId}`,
       buildMqttNotification(
         'matchmaking',
-        MqttNotificationType.MATCH_FOUND,
-        match,
+        MqttNotificationType.BOT_OPPONENT_OFFERED,
+        offer,
+      ),
+    );
+  }
+
+  /** Notifies a player that a pending bot offer was declined or invalidated. */
+  async botOpponentDeclined(playerId: string, offer: MatchmakingBotOfferDto) {
+    await this.publish(
+      `/matchmaking/rooms/player/${playerId}`,
+      buildMqttNotification(
+        'matchmaking',
+        MqttNotificationType.BOT_OPPONENT_DECLINED,
+        offer,
       ),
     );
   }

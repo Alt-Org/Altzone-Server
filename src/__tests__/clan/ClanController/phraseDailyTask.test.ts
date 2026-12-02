@@ -24,7 +24,7 @@ describe('ClanController phrase daily task', () => {
     const progressResult = {
       status: 'completed',
       task: {
-        type: ServerTaskName.INNER_VOICE,
+        type: ServerTaskName.UPDATE_CLAN_MOTTO,
         points: 10,
         coins: 5,
         clan_id: clanId,
@@ -107,17 +107,24 @@ describe('ClanController phrase daily task', () => {
     expect(dailyTasksService.updateClanTask).toHaveBeenCalledWith(
       clanId,
       'player-1',
-      ServerTaskName.INNER_VOICE,
+      ServerTaskName.UPDATE_CLAN_MOTTO,
       session,
     );
     expect(
       dailyTaskProgressService.handleClanTaskCompletion,
-    ).toHaveBeenCalledWith(expect.any(Object), session, false);
+    ).toHaveBeenCalledWith(expect.any(Object), session);
     expect(session.commitTransaction).toHaveBeenCalled();
     expect(
       dailyTaskProgressService.notifyClanTaskCompletion,
     ).toHaveBeenCalled();
     expect(notifier).toHaveBeenCalledWith(clanId, 'Victory or nothing!');
+    expect(session.commitTransaction.mock.invocationCallOrder[0]).toBeLessThan(
+      dailyTaskProgressService.notifyClanTaskCompletion.mock
+        .invocationCallOrder[0],
+    );
+    expect(session.commitTransaction.mock.invocationCallOrder[0]).toBeLessThan(
+      notifier.mock.invocationCallOrder[0],
+    );
   });
 
   it('does not progress the task or publish MQTT when the phrase is unchanged', async () => {

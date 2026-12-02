@@ -22,6 +22,7 @@ import { BoxHelper } from './util/boxHelper';
 import {
   IServiceReturn,
   TIServiceReadManyOptions,
+  TIServiceReadOneOptions,
   TReadByIdOptions,
 } from '../common/service/basicService/IService';
 import { ObjectId } from 'mongodb';
@@ -33,6 +34,10 @@ import {
   initializeSession,
 } from '../common/function/Transactions';
 import { CreateBoxDto } from './dto/createBox.dto';
+import {
+  BOX_SESSION_MAX_PARTICIPANTS,
+  BOX_SESSION_MIN_PARTICIPANTS,
+} from './consts/boxSessionConstants';
 
 @Injectable()
 export class BoxService {
@@ -76,6 +81,16 @@ export class BoxService {
     if (validationErrors) return [null, validationErrors];
 
     return this.basicService.createOne(box, { session });
+  }
+
+  /**
+   * Reads a Box in DB.
+   *
+   * @param options - Options for reading box
+   * @returns Box on succeed or an array of ServiceErrors if any occurred.
+   */
+  async readOne(options: TIServiceReadOneOptions) {
+    return this.basicService.readOne<BoxDocument>(options);
   }
 
   /**
@@ -177,6 +192,48 @@ export class BoxService {
           }),
         ],
       ];
+    if (box.testersAmount !== undefined && !Number.isInteger(box.testersAmount))
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.NOT_NUMBER,
+            field: 'testersAmount',
+            value: box.testersAmount,
+            message: 'testersAmount must be an integer',
+          }),
+        ],
+      ];
+    if (
+      box.testersAmount !== undefined &&
+      box.testersAmount < BOX_SESSION_MIN_PARTICIPANTS
+    )
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.LESS_THAN_MIN,
+            field: 'testersAmount',
+            value: box.testersAmount,
+            message: `testersAmount must be at least ${BOX_SESSION_MIN_PARTICIPANTS}`,
+          }),
+        ],
+      ];
+    if (
+      box.testersAmount !== undefined &&
+      box.testersAmount > BOX_SESSION_MAX_PARTICIPANTS
+    )
+      return [
+        null,
+        [
+          new ServiceError({
+            reason: SEReason.MORE_THAN_MAX,
+            field: 'testersAmount',
+            value: box.testersAmount,
+            message: `testersAmount cannot exceed ${BOX_SESSION_MAX_PARTICIPANTS}`,
+          }),
+        ],
+      ];
     const { _id, ...fieldsToUpdate } = box;
 
     const [isSuccess, errors] = await this.basicService.updateOneById(
@@ -261,6 +318,7 @@ export class BoxService {
       createdClan_ids: [],
       testerAccountsClaimed: 0,
       accountClaimersIds: [],
+      packageRace: null,
     });
     if (boxUpdateErrors) {
       return await cancelTransaction(session, boxUpdateErrors);

@@ -14,7 +14,6 @@ import { Player } from '../../player/schemas/player.schema';
 import { Clan } from '../../clan/clan.schema';
 import { PasswordGenerator } from '../../common/function/passwordGenerator';
 import { SessionStage } from '../enum/SessionStage.enum';
-import { PredefinedDailyTask } from '../dailyTask/predefinedDailyTask.schema';
 import { SoulHome } from '../../clanInventory/soulhome/soulhome.schema';
 import { Room } from '../../clanInventory/room/room.schema';
 import { Stock } from '../../clanInventory/stock/stock.schema';
@@ -27,6 +26,23 @@ import {
   initializeSession,
 } from '../../common/function/Transactions';
 import { Environment } from '../../common/enum/environment.enum';
+import { BoxClanPlan, createBoxClanPlans } from '../util/createBoxClanPlans';
+import {
+  TaskGeneratorService,
+  TaskInfo,
+} from '../../dailyTasks/taskGenerator.service';
+import {
+  UIDailyTaskData,
+  uiDailyTasks,
+} from '../../dailyTasks/uiDailyTasks/uiDailyTasks';
+import {
+  BOX_LIFETIME_MS,
+  BOX_SESSION_DURATION_MS,
+  BOX_SESSION_POINTS_PER_MEMBER,
+  BOX_SESSION_TASK_COUNT,
+} from '../consts/boxSessionConstants';
+import { PackageRaceStatus } from '../packageRace/enum/packageRaceStatus.enum';
+import { PackageRaceTeamResult } from '../packageRace/packageRace.schema';
 
 /**
  * Class responsible for starting the testing session process.
@@ -43,6 +59,7 @@ export default class SessionStarterService {
     @InjectConnection() private readonly connection: Connection,
     private readonly clanService: ClanService,
     private readonly dailyTasksService: DailyTasksService,
+    private readonly taskGeneratorService: TaskGeneratorService,
     private readonly passwordGenerator: PasswordGenerator,
   ) {
     this.basicService = new BasicService(taskModel);
@@ -56,6 +73,7 @@ export default class SessionStarterService {
    * - Generates and sets shared password
    * - Sets testing session stage to TESTING
    * - Sets reset and removal times of the box
+   * - Starts the package race between the two created clans (session teams)
    *
    * @param box_id _id of the box where to start the session
    *
@@ -69,8 +87,8 @@ export default class SessionStarterService {
       this.passwordGenerator.generatePassword('fi') + `-${randNumber}`;
 
     const now = new Date().getTime();
-    const timeAfterWeek = now + 60 * 60 * 24 * 7 * 1000;
-    const timeAfterMonth = now + 60 * 60 * 24 * 30 * 1000;
+    const timeAfterWeek = now + BOX_SESSION_DURATION_MS;
+    const timeAfterMonth = now + BOX_LIFETIME_MS;
 
     const [session, initErrors] = await initializeSession(this.connection);
     if (!session) return [null, initErrors];
@@ -78,10 +96,25 @@ export default class SessionStarterService {
     const [boxInDB, error] = await this.getAndValidateBox(box_id, session);
     if (error) return [null, error];
 
+    let clanPlans: [BoxClanPlan, BoxClanPlan];
+    try {
+      clanPlans = createBoxClanPlans(boxInDB.testersAmount);
+    } catch (error) {
+      return cancelTransaction(session, [
+        new ServiceError({
+          reason: SEReason.MISCONFIGURED,
+          field: 'testersAmount',
+          value: boxInDB.testersAmount,
+          message: (error as Error).message,
+        }),
+      ]);
+    }
+
     const [clans, err] = await this.createBoxClans(
       boxInDB.clansToCreate[0].name,
       boxInDB.clansToCreate[1].name,
       box_id.toString(),
+      clanPlans,
       session,
     );
     if (err) return [null, err];
@@ -99,7 +132,18 @@ export default class SessionStarterService {
     );
     if (updateErr) return await cancelTransaction(session, updateErr);
 
-    const dailyTasksToCreate = boxInDB.dailyTasks.map((task) => task['_doc']);
+    let dailyTasksToCreate: (TaskInfo | UIDailyTaskData)[];
+    try {
+      dailyTasksToCreate = this.createBoxSessionTaskPool();
+    } catch (error) {
+      return cancelTransaction(session, [
+        new ServiceError({
+          reason: SEReason.MISCONFIGURED,
+          field: 'dailyTasks',
+          message: (error as Error).message,
+        }),
+      ]);
+    }
     const [, tasksCreationErrors] = await this.createDailyTasks(
       dailyTasksToCreate,
       clans[0]._id,
@@ -118,6 +162,13 @@ export default class SessionStarterService {
         testersSharedPassword: testersPassword,
         sessionResetTime: timeAfterWeek,
         boxRemovalTime: timeAfterMonth,
+        packageRace: {
+          status: PackageRaceStatus.ACTIVE,
+          startedAt: new Date(now),
+          endsAt: new Date(timeAfterWeek),
+          endedAt: null,
+          teams: this.createPackageRaceTeams(clans, clanPlans),
+        },
       },
       { session },
     );
@@ -141,11 +192,13 @@ export default class SessionStarterService {
     clanName1: string,
     clanName2: string,
     box_id: string,
+    clanPlans: [BoxClanPlan, BoxClanPlan],
     session: ClientSession,
   ): Promise<IServiceReturn<Clan[]>> {
     const [clan1Resp, clan1Errors] = await this.createBoxClan(
       clanName1,
       box_id,
+      clanPlans[0],
       session,
     );
     if (clan1Errors) return [null, clan1Errors];
@@ -153,6 +206,7 @@ export default class SessionStarterService {
     const [clan2Resp, clan2Errors] = await this.createBoxClan(
       clanName2,
       box_id,
+      clanPlans[1],
       session,
     );
     if (clan2Errors) return [null, clan2Errors];
@@ -173,6 +227,7 @@ export default class SessionStarterService {
   private async createBoxClan(
     clanName: string,
     box_id: string,
+    clanPlan: BoxClanPlan,
     session: ClientSession,
   ): Promise<IServiceReturn<Clan>> {
     const defaultClanData = {
@@ -186,6 +241,8 @@ export default class SessionStarterService {
       await this.clanService.createOneWithoutAdmin(
         {
           name: clanName,
+          boxMemberLimit: clanPlan.memberLimit,
+          targetPoints: clanPlan.targetPoints,
           ...defaultClanData,
         },
         session,
@@ -259,7 +316,7 @@ export default class SessionStarterService {
    * @returns true if tasks was created or ServiceErrors if any occurred
    */
   private async createDailyTasks(
-    tasks: PredefinedDailyTask[],
+    tasks: (TaskInfo | UIDailyTaskData)[],
     clan1_id: string | ObjectId,
     clan2_id: string | ObjectId,
     box_id: string,
@@ -269,10 +326,8 @@ export default class SessionStarterService {
       return {
         ...dailyTask,
         amountLeft: dailyTask.amount,
-        title: { fi: dailyTask.title },
-        timeLimitMinutes: 30,
+        title: { ...dailyTask.title },
         player_id: null,
-        _id: undefined,
         box_id,
       };
     });
@@ -296,6 +351,51 @@ export default class SessionStarterService {
       return await cancelTransaction(session, clan2TasksCreationErrors);
 
     return [true, null];
+  }
+
+  /**
+   * Creates the package race teams from the session clans.
+   *
+   * @param clans created session clans
+   * @param clanPlans plans the clans were created with
+   *
+   * @returns package race teams
+   */
+  private createPackageRaceTeams(
+    clans: Clan[],
+    clanPlans: [BoxClanPlan, BoxClanPlan],
+  ): PackageRaceTeamResult[] {
+    return clans.map((clan, i) => ({
+      team_id: new ObjectId(clan._id.toString()),
+      name: clan.name,
+      memberCount: clanPlans[i].memberLimit,
+      targetPoints: BOX_SESSION_POINTS_PER_MEMBER * clanPlans[i].memberLimit,
+      taskPoints: 0,
+      battlePoints: 0,
+    }));
+  }
+
+  /**
+   * Creates exactly one instance of every server and UI daily task type for a
+   * Box testing session.
+   */
+  private createBoxSessionTaskPool(): (TaskInfo | UIDailyTaskData)[] {
+    const tasks = [
+      ...this.taskGeneratorService.createAllServerTaskValues(),
+      ...Object.values(uiDailyTasks),
+    ];
+    const uniqueTypes = new Set(tasks.map((task) => task.type));
+
+    if (
+      tasks.length !== BOX_SESSION_TASK_COUNT ||
+      uniqueTypes.size !== BOX_SESSION_TASK_COUNT
+    ) {
+      throw new Error(
+        `Box session task catalog must contain exactly ${BOX_SESSION_TASK_COUNT} unique task types`,
+      );
+    }
+
+    return tasks;
   }
 
   /**

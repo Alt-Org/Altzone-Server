@@ -37,4 +37,12 @@ export enum ModelName {
   BOX = 'Box',
   GROUP_ADMIN = 'GroupAdmin',
   FRIENDSHIP = 'Friendship',
+  SESSION = 'Session',
+  GAME_ANALYSIS_RESPONSE = 'GameAnalysisResponse', // for game analytics tasks
+  PLAYER_LEADERBOARD_WIN = 'PlayerLeaderboardWin',
+  CLAN_LEADERBOARD_WIN = 'ClanLeaderboardWin',
+  MATCHMAKING_REWARD_CLAIM = 'MatchmakingRewardClaim',
+  SESSION_TASK_COMPLETION = 'SessionTaskCompletion',
+  PACKAGE_RACE_BATTLE_RESULT = 'PackageRaceBattleResult',
+  MATCHMAKING_MATCH_HISTORY = 'MatchmakingMatchHistory',
 }

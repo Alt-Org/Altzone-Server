@@ -19,16 +19,19 @@ jest.mock('argon2', () => ({
   verify: jest.fn(async (hashed: string, plain: string) => {
     return hashed === hashedPassword && plain === validPassword;
   }),
+  hash: jest.fn().mockResolvedValue('mocked-hash'),
 }));
 
 describe('BoxAuthService.signIn() test suite', () => {
   const validUsername = 'valid-username';
+  const refreshToken = 'refresh-token';
   const accessToken = 'access-token';
   const tokenExpires = new Date().getTime();
 
   const signAsyncSpy = jest
     .spyOn(JwtService.prototype, 'signAsync')
-    .mockResolvedValue(accessToken);
+    .mockResolvedValueOnce(refreshToken)
+    .mockResolvedValueOnce(accessToken);
   jest
     .spyOn(JwtService.prototype, 'decode')
     .mockReturnValue({ exp: tokenExpires });
@@ -96,7 +99,10 @@ describe('BoxAuthService.signIn() test suite', () => {
       profile_id: clearedPlayer.profile_id.toString(),
     };
 
-    const result = await boxAuthService.signIn(validUsername, validPassword);
+    const [result, errors] = await boxAuthService.signIn(
+      validUsername,
+      validPassword,
+    );
     const clearedResult = clearDBRespDefaultFields(result);
     const clearedPlayerResult = {
       ...clearDBRespDefaultFields(result['Player']),
@@ -113,6 +119,7 @@ describe('BoxAuthService.signIn() test suite', () => {
       username: existingAdminProfile.username,
     };
 
+    expect(errors).toBeNull();
     expect(clearedResult).toMatchObject({
       ...expectedResult,
       Player: expect.anything(),
@@ -128,16 +135,30 @@ describe('BoxAuthService.signIn() test suite', () => {
 
     await boxAuthService.signIn(validUsername, validPassword);
 
-    expect(signAsyncSpy).toHaveBeenCalledWith(
+    expect(signAsyncSpy).toHaveBeenNthCalledWith(
+      1,
       {
         profile_id: existingAdminProfile._id.toString(),
         player_id: createdPlayer._id.toString(),
         box_id: existingBox._id.toString(),
         groupAdmin: true,
-        tokenVersion: 0,
+        session_id: expect.any(String),
+        token_id: expect.any(String),
         type: 'refresh',
       },
-      { expiresIn: '2d' },
+      { expiresIn: '30d' },
+    );
+
+    expect(signAsyncSpy).toHaveBeenNthCalledWith(
+      2,
+      {
+        profile_id: existingAdminProfile._id.toString(),
+        player_id: createdPlayer._id.toString(),
+        box_id: existingBox._id.toString(),
+        groupAdmin: true,
+        type: 'access',
+      },
+      { expiresIn: '15m' },
     );
   });
 
@@ -147,16 +168,30 @@ describe('BoxAuthService.signIn() test suite', () => {
 
     await boxAuthService.signIn(validUsername, validPassword);
 
-    expect(signAsyncSpy).toHaveBeenCalledWith(
+    expect(signAsyncSpy).toHaveBeenNthCalledWith(
+      1,
       {
         profile_id: existingAdminProfile._id.toString(),
         player_id: createdPlayer._id.toString(),
         box_id: existingBox._id.toString(),
         groupAdmin: true,
-        tokenVersion: 0,
+        session_id: expect.any(String),
+        token_id: expect.any(String),
         type: 'refresh',
       },
-      { expiresIn: '2d' },
+      { expiresIn: '30d' },
+    );
+
+    expect(signAsyncSpy).toHaveBeenNthCalledWith(
+      2,
+      {
+        profile_id: existingAdminProfile._id.toString(),
+        player_id: createdPlayer._id.toString(),
+        box_id: existingBox._id.toString(),
+        groupAdmin: true,
+        type: 'access',
+      },
+      { expiresIn: '15m' },
     );
   });
 
@@ -164,34 +199,44 @@ describe('BoxAuthService.signIn() test suite', () => {
     const player = playerBuilder.setProfileId(existingAdminProfile._id).build();
     await playerModel.create(player);
 
-    const result = await boxAuthService.signIn(validUsername, validPassword);
+    const [result] = await boxAuthService.signIn(validUsername, validPassword);
 
     expect(result['Clan']).toBeUndefined();
   });
 
-  it('Should return null if profile does not exists', async () => {
-    const result = await boxAuthService.signIn(
+  it('Should return VALIDATION SError if profile not found', async () => {
+    const [result, errors] = await boxAuthService.signIn(
       'non-existing-user',
       validPassword,
     );
     expect(result).toBeNull();
+    expect(errors).toContainSE_VALIDATION();
   });
 
-  it('Should return null if player does not exists', async () => {
-    const result = await boxAuthService.signIn(validUsername, validPassword);
+  it('Should return NOT_FOUND SError if player not found', async () => {
+    const [result, errors] = await boxAuthService.signIn(
+      validUsername,
+      validPassword,
+    );
     expect(result).toBeNull();
+    expect(errors).toContainSE_NOT_FOUND();
   });
 
-  it('Should return null if password is not valid', async () => {
-    const result = await boxAuthService.signIn(
+  it('Should return VALIDATION SError if provided password is not valid', async () => {
+    const [result, errors] = await boxAuthService.signIn(
       validUsername,
       'invalid-password',
     );
     expect(result).toBeNull();
+    expect(errors).toContainSE_VALIDATION();
   });
 
-  it('Should return null if hashed password is provided', async () => {
-    const result = await boxAuthService.signIn(validUsername, hashedPassword);
+  it('Should return VALIDATION SError if provided password is hashed', async () => {
+    const [result, errors] = await boxAuthService.signIn(
+      validUsername,
+      hashedPassword,
+    );
     expect(result).toBeNull();
+    expect(errors).toContainSE_VALIDATION();
   });
 });

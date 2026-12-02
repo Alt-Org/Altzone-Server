@@ -4,22 +4,29 @@ import { ServerTaskName } from '../../dailyTasks/enum/serverTaskName.enum';
 import { ChatEmotion } from '../../chat/enum/chatEmotion.enum';
 import { ChatResponseType } from '../../chat/enum/chatResponseType.enum';
 
-describe('PLAY_WITH_EMOTIONS daily task', () => {
+describe('SPECTRUM_OF_EMOTIONS daily task', () => {
   const createService = (updatedTask: any = null) => {
+    const replacementTask = { _id: 'task-2' };
     const model = {
       findOneAndUpdate: jest.fn(() => ({
         exec: jest.fn().mockResolvedValue(updatedTask),
       })),
+      findOneAndDelete: jest.fn(() => ({
+        exec: jest.fn().mockResolvedValue(updatedTask),
+      })),
+      create: jest.fn().mockResolvedValue([replacementTask]),
     };
     const progressService = { handleProgress: jest.fn() };
     const service = new DailyTasksService(
       model as any,
-      {} as Connection,
+      {
+        transaction: jest.fn((callback) => callback({})),
+      } as unknown as Connection,
       {} as any,
       {} as any,
       {
         createTaskRandomValues: jest.fn().mockReturnValue({
-          type: ServerTaskName.GO_TO_BATTLE,
+          type: ServerTaskName.PLAY_A_BATTLE,
           amount: 2,
           points: 10,
           coins: 5,
@@ -28,6 +35,7 @@ describe('PLAY_WITH_EMOTIONS daily task', () => {
         }),
       } as any,
       progressService as any,
+      {} as any,
     );
     const basicService = {
       updateOne: jest.fn().mockResolvedValue([true, null]),
@@ -67,18 +75,15 @@ describe('PLAY_WITH_EMOTIONS daily task', () => {
       expect.objectContaining({
         player_id: 'player-1',
         clan_id: 'clan-1',
-        type: ServerTaskName.PLAY_WITH_EMOTIONS,
+        type: ServerTaskName.SPECTRUM_OF_EMOTIONS,
         $or: [
           { 'progress.key': { $exists: false } },
           { 'progress.key': ChatResponseType.NEED_COMPANY },
         ],
         'progress.steps': { $ne: -1 },
+        isRewarded: { $ne: true },
       }),
-      {
-        $set: { 'progress.key': ChatResponseType.NEED_COMPANY },
-        $addToSet: { 'progress.steps': -1 },
-        $inc: { amountLeft: -1 },
-      },
+      expect.any(Array),
       expect.objectContaining({ new: true }),
     );
   });
@@ -120,7 +125,7 @@ describe('PLAY_WITH_EMOTIONS daily task', () => {
 
     const [result, errors] = await service.handleDailyTaskEvent({
       playerId: 'player-1',
-      serverTaskName: ServerTaskName.PLAY_WITH_EMOTIONS,
+      serverTaskName: ServerTaskName.SPECTRUM_OF_EMOTIONS,
       clanId: 'clan-1',
       responseType: ChatResponseType.YES,
       emotion: ChatEmotion.JOY,
@@ -141,7 +146,7 @@ describe('PLAY_WITH_EMOTIONS daily task', () => {
         steps: [-1, 0, 1, 2, 3, 4],
       },
     };
-    const { basicService, service } = createService(updatedTask);
+    const { model, service } = createService(updatedTask);
 
     const [result, errors] = await service.updatePlayWithEmotionsTask(
       'player-1',
@@ -152,11 +157,21 @@ describe('PLAY_WITH_EMOTIONS daily task', () => {
 
     expect(errors).toBeNull();
     expect(result).toMatchObject({ status: 'completed', currentAmountLeft: 0 });
-    expect(basicService.updateOne).toHaveBeenCalledWith(
-      expect.objectContaining({
-        $set: expect.objectContaining({ amountLeft: 2, progress: {} }),
-      }),
-      expect.anything(),
+    expect(model.findOneAndDelete).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: 'task-1', isRewarded: true }),
+      expect.objectContaining({ session: expect.anything() }),
+    );
+    expect(model.create).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          clan_id: 'clan-1',
+          player_id: null,
+          amountLeft: 2,
+          progress: {},
+          isRewarded: false,
+        }),
+      ],
+      expect.objectContaining({ session: expect.anything() }),
     );
   });
 });

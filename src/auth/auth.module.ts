@@ -14,6 +14,11 @@ import { PlayerSchema } from '../player/schemas/player.schema';
 import { ProfileSchema } from '../profile/profile.schema';
 import { ClanSchema } from '../clan/clan.schema';
 import { ProfileModule } from '../profile/profile.module';
+import { SessionSchema } from '../session/session.schema';
+import { PlayerModule } from '../player/player.module';
+import { ClanModule } from '../clan/clan.module';
+import { BoxModule } from '../box/box.module';
+import { SessionModule } from '../session/session.module';
 
 @Module({
   imports: [
@@ -29,8 +34,13 @@ import { ProfileModule } from '../profile/profile.module';
       { name: ModelName.CLAN, schema: ClanSchema },
       { name: ModelName.BOX, schema: BoxSchema },
       { name: ModelName.GROUP_ADMIN, schema: GroupAdminSchema },
+      { name: ModelName.SESSION, schema: SessionSchema },
     ]),
     forwardRef(() => ProfileModule),
+    PlayerModule,
+    forwardRef(() => ClanModule),
+    SessionModule,
+    forwardRef(() => BoxModule),
   ],
   providers: [AuthService, BoxAuthService, AuthServiceProvider],
   controllers: [AuthController],
