@@ -216,6 +216,9 @@ export class PackageRaceBattleRewarder {
 
     const race = box.packageRace;
     if (!race || race.status !== PackageRaceStatus.ACTIVE) return [false, null];
+    // The race may still be ACTIVE until it is ended, but its time is up
+    if (race.endsAt && new Date(race.endsAt).getTime() <= Date.now())
+      return [false, null];
 
     const raceTeamIds = new Set(
       (race.teams ?? []).map((team) => team.team_id.toString()),
