@@ -55,6 +55,16 @@ describe('PackageRaceBattleRewarder.areTeamsInActiveRace() test suite', () => {
     expect(await areTeamsInActiveRace(box_id, clanIds)).toEqual([false, null]);
   });
 
+  it('Should return false if the package race time limit has expired', async () => {
+    const { box_id, clanIds } = await createStartedBox();
+    await boxModel.updateOne(
+      { _id: box_id },
+      { $set: { 'packageRace.endsAt': new Date(Date.now() - 1000) } },
+    );
+
+    expect(await areTeamsInActiveRace(box_id, clanIds)).toEqual([false, null]);
+  });
+
   it('Should return false if one of the teams does not take part in the package race', async () => {
     const { box_id, clanIds } = await createStartedBox();
 
