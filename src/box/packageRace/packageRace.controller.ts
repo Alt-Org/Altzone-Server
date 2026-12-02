@@ -21,8 +21,8 @@ export class PackageRaceController {
    *
    * @remarks Get the package race between the two teams of the logged-in user's box session.
    *
-   * While the package race's status is "ACTIVE", team points are live.
-   * when the status is "ENDED", the results are frozen.
+   * While the box session is not started, the status is "PREPARING" and startedAt, endsAt and teams are not set yet.
+   * The race becomes "ACTIVE" when the session is started.
    */
   @ApiResponseDescription({
     success: {
@@ -40,7 +40,7 @@ export class PackageRaceController {
   /**
    * End package race of the box
    *
-   * @remarks End the active package race of the logged-in user's box session and freeze the team results.
+   * @remarks End the active package race of the logged-in user's box session, freeze the team results and resolve the winner.
    *
    * Notice that only the group admin can end the package race.
    */
@@ -50,7 +50,7 @@ export class PackageRaceController {
       dto: PackageRaceDto,
       modelName: ModelName.BOX,
     },
-    errors: [401, 403, 404],
+    errors: [400, 401, 403, 404],
   })
   @Post('/end')
   @IsGroupAdmin()
