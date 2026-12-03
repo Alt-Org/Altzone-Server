@@ -76,7 +76,7 @@ describe('PackageRaceHelperService.resolveOutcome() test suite', () => {
     PackageRaceEndReason.TIME_LIMIT_REACHED,
     PackageRaceEndReason.ENDED_BY_TEACHER,
     PackageRaceEndReason.BOX_RESET,
-  ])('Should produce a tie on equal total points', (reason) => {
+  ])('Should produce a tie on equal total points on %s', (reason) => {
     const outcome = helperService.resolveOutcome(
       [team(100, 50), team(140, 10)],
       reason,
