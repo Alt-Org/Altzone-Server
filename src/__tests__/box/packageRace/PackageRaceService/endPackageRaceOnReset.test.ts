@@ -49,7 +49,9 @@ describe('PackageRaceService.endPackageRaceOnReset() test suite', () => {
     const { box_id } = await createStartedBox();
     await boxModel.updateOne({ _id: box_id }, { packageRace: null });
 
-    await expect(service.endPackageRaceOnReset(box_id)).resolves.toBeUndefined();
+    await expect(
+      service.endPackageRaceOnReset(box_id),
+    ).resolves.toBeUndefined();
     expect(raceEnded).not.toHaveBeenCalled();
   });
 });

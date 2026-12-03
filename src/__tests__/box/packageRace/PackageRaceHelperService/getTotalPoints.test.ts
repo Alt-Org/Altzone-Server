@@ -23,9 +23,9 @@ describe('PackageRaceHelperService.getTotalPoints() test suite', () => {
   });
 
   it('Should not include the target points', () => {
-    expect(
-      helperService.getTotalPoints({ ...team, targetPoints: 99999 }),
-    ).toBe(150);
+    expect(helperService.getTotalPoints({ ...team, targetPoints: 99999 })).toBe(
+      150,
+    );
   });
 
   it('Should return 0 if the team has no points', () => {
@@ -38,8 +38,8 @@ describe('PackageRaceHelperService.getTotalPoints() test suite', () => {
     expect(
       helperService.getTotalPoints({ ...team, taskPoints: undefined }),
     ).toBe(100);
-    expect(
-      helperService.getTotalPoints({ ...team, battlePoints: null }),
-    ).toBe(50);
+    expect(helperService.getTotalPoints({ ...team, battlePoints: null })).toBe(
+      50,
+    );
   });
 });
