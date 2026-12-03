@@ -5,6 +5,7 @@ import ClanModule from '../../../clan/modules/clan.module';
 import ClanBuilderFactory from '../../../clan/data/clanBuilderFactory';
 import { PackageRaceStatus } from '../../../../box/packageRace/enum/packageRaceStatus.enum';
 import { SessionStage } from '../../../../box/enum/SessionStage.enum';
+import { PACKAGE_RACE_MAX_DURATION_MS } from '../../../../box/consts/boxSessionConstants';
 
 export type StartedBoxTeam = {
   name: string;
@@ -14,8 +15,10 @@ export type StartedBoxTeam = {
   memberCount: number;
 };
 
-export const raceStartedAt = new Date('2026-11-01T10:00:00.000Z');
-export const raceEndsAt = new Date('2026-11-08T10:00:00.000Z');
+export const raceStartedAt = new Date(Date.now() - 5 * 60 * 1000);
+export const raceEndsAt = new Date(
+  raceStartedAt.getTime() + PACKAGE_RACE_MAX_DURATION_MS,
+);
 
 let nameCounter = 0;
 export const uniqueName = (prefix: string) => `${prefix}-${nameCounter++}`;
@@ -85,6 +88,9 @@ export async function createStartedBox(
       startedAt: raceStartedAt,
       endsAt: raceEndsAt,
       endedAt: null,
+      endReason: null,
+      winnerTeamId: null,
+      isTie: false,
       teams: teams.map((team, i) => ({
         team_id: clanIds[i],
         name: team.name,
@@ -97,6 +103,23 @@ export async function createStartedBox(
   });
 
   return { box_id: box_id.toString(), clanIds };
+}
+
+/**
+ * Moves the end time of the box's package race to the past making it expire.
+ *
+ * @param box_id _id of the box with a package race.
+ *
+ * @returns the new endsAt of the package race.
+ */
+export async function expireRace(box_id: string) {
+  const endsAt = new Date(Date.now() - 60 * 1000);
+  await BoxModule.getBoxModel().updateOne(
+    { _id: box_id },
+    { 'packageRace.endsAt': endsAt },
+  );
+
+  return endsAt;
 }
 
 /**

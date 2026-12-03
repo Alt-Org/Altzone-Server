@@ -4,6 +4,8 @@ import PlayerModule from '../../../player/modules/player.module';
 import PlayerBuilderFactory from '../../../player/data/playerBuilderFactory';
 import { PackageRaceService } from '../../../../box/packageRace/packageRace.service';
 import { PackageRaceStatus } from '../../../../box/packageRace/enum/packageRaceStatus.enum';
+import { PackageRaceEndReason } from '../../../../box/packageRace/enum/packageRaceEndReason.enum';
+import PackageRaceNotifier from '../../../../box/packageRace/packageRace.notifier';
 import { envVars } from '../../../../common/service/envHandler/envVars';
 import { Environment } from '../../../../common/service/envHandler/enum/environment.enum';
 import { getNonExisting_id } from '../../../test_utils/util/getNonExisting_id';
@@ -11,6 +13,7 @@ import {
   createNotStartedBox,
   createStartedBox,
   defaultTeams,
+  expireRace,
   raceEndsAt,
   raceStartedAt,
   uniqueName,
@@ -27,11 +30,17 @@ describe('PackageRaceService.getPackageRace() test suite', () => {
   const playerModel = PlayerModule.getPlayerModel();
   const playerBuilder = PlayerBuilderFactory.getBuilder('Player');
 
+  let raceEnded: jest.SpyInstance;
+
   beforeEach(async () => {
     service = await BoxModule.getPackageRaceService();
+    raceEnded = jest
+      .spyOn(PackageRaceNotifier.prototype, 'raceEnded')
+      .mockImplementation(() => undefined);
   });
 
   afterEach(async () => {
+    jest.restoreAllMocks();
     await Promise.all([
       boxModel.deleteMany(),
       clanModel.deleteMany(),
@@ -52,6 +61,9 @@ describe('PackageRaceService.getPackageRace() test suite', () => {
       startedAt: raceStartedAt,
       endsAt: raceEndsAt,
       endedAt: null,
+      endReason: null,
+      winnerTeamId: null,
+      isTie: false,
       teams: [
         {
           teamId: clanIds[0].toString(),
@@ -141,14 +153,51 @@ describe('PackageRaceService.getPackageRace() test suite', () => {
     expect(race.teams[0].memberCount).toBe(13);
   });
 
-  it('Should return ServiceError NOT_FOUND if the session of the box is not started', async () => {
+  it('Should end an expired race when it is read', async () => {
+    const { box_id } = await createStartedBox();
+    await expireRace(box_id);
+
+    const [race, errors] = await service.getPackageRace(box_id);
+
+    expect(errors).toBeNull();
+    expect(race.status).toBe(PackageRaceStatus.ENDED);
+    expect(race.endReason).toBe(PackageRaceEndReason.TIME_LIMIT_REACHED);
+  });
+
+  it('Should return the same result to concurrent reads of an expired race', async () => {
+    const { box_id } = await createStartedBox();
+    await expireRace(box_id);
+
+    const [[first], [second]] = await Promise.all([
+      service.getPackageRace(box_id),
+      service.getPackageRace(box_id),
+      service.endExpiredPackageRaces(),
+    ]);
+
+    expect(first.status).toBe(PackageRaceStatus.ENDED);
+    expect(second.status).toBe(PackageRaceStatus.ENDED);
+    expect(second.endedAt).toEqual(first.endedAt);
+    expect(second.winnerTeamId).toBe(first.winnerTeamId);
+    expect(raceEnded).toHaveBeenCalledTimes(1);
+  });
+
+  it('Should return a PREPARING package race if the session of the box is not started', async () => {
     const box_id = await createNotStartedBox();
 
     const [race, errors] = await service.getPackageRace(box_id);
 
-    expect(race).toBeNull();
-    expect(errors).toContainSE_NOT_FOUND();
-    expect(errors[0].field).toBe('packageRace');
+    expect(errors).toBeNull();
+    expect(race).toEqual({
+      boxId: box_id,
+      status: PackageRaceStatus.PREPARING,
+      startedAt: null,
+      endsAt: null,
+      endedAt: null,
+      endReason: null,
+      winnerTeamId: null,
+      isTie: false,
+      teams: [],
+    });
   });
 
   it('Should return ServiceError NOT_FOUND if the box does not exist', async () => {
