@@ -3,8 +3,8 @@ import ClanModule from '../../../clan/modules/clan.module';
 import { Environment } from '../../../../common/service/envHandler/enum/environment.enum';
 import PlayerModule from '../../../player/modules/player.module';
 import { PackageRaceService } from '../../../../box/packageRace/packageRace.service';
-import { PackageRaceStatus } from '../../../../box/packageRace/enum/packageRaceStatus.enum';
 import { PackageRaceEndReason } from '../../../../box/packageRace/enum/packageRaceEndReason.enum';
+import { PackageRaceStatus } from '../../../../box/packageRace/enum/packageRaceStatus.enum';
 import PackageRaceNotifier from '../../../../box/packageRace/packageRace.notifier';
 import { envVars } from '../../../../common/service/envHandler/envVars';
 import {
