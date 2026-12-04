@@ -136,6 +136,9 @@ export class SessionTaskRewarder {
     const race = box?.packageRace;
     if (!race || race.status !== PackageRaceStatus.ACTIVE) return false;
 
+    if (race.endsAt && new Date(race.endsAt).getTime() <= Date.now())
+      return false;
+
     return (race.teams ?? []).some(
       (team) => team.team_id.toString() === teamId,
     );

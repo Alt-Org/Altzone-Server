@@ -49,6 +49,16 @@ describe('SessionTaskRewarder.isTeamInActiveRace() test suite', () => {
     expect(await isTeamInActiveRace(box_id, clanIds[0].toString())).toBe(false);
   });
 
+  it('Should return false if the package race time limit has expired', async () => {
+    const { box_id, clanIds } = await createStartedBox();
+    await boxModel.updateOne(
+      { _id: box_id },
+      { $set: { 'packageRace.endsAt': new Date(Date.now() - 1000) } },
+    );
+
+    expect(await isTeamInActiveRace(box_id, clanIds[0].toString())).toBe(false);
+  });
+
   it('Should return false if the team does not take part in the package race', async () => {
     const { box_id } = await createStartedBox();
 

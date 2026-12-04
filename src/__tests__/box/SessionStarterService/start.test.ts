@@ -12,6 +12,7 @@ import { SessionStage } from '../../../box/enum/SessionStage.enum';
 import ClanModule from '../../clan/modules/clan.module';
 import {
   BOX_SESSION_DURATION_MS,
+  PACKAGE_RACE_MAX_DURATION_MS,
   BOX_SESSION_MAX_PARTICIPANTS,
   BOX_SESSION_POINTS_PER_MEMBER,
   BOX_SESSION_TASK_COUNT,
@@ -218,18 +219,33 @@ describe('SessionStarterService.start() test suite', () => {
     expect(clans.map((clan) => clan.targetPoints)).toEqual([6300, 5880]);
   });
 
-  it('Should start an active package race that ends when the session is reset', async () => {
+  it('Should start an active package race with a 45-minute time limit', async () => {
     await starter.start(existingBox._id);
 
     const boxInDB = await boxModel.findById(existingBox._id).lean();
 
     expect(boxInDB.packageRace.status).toBe(PackageRaceStatus.ACTIVE);
     expect(boxInDB.packageRace.endedAt).toBeNull();
-    expect(boxInDB.packageRace.endsAt.getTime()).toBe(boxInDB.sessionResetTime);
+    expect(boxInDB.packageRace.endReason).toBeNull();
+    expect(boxInDB.packageRace.winner_id).toBeNull();
+    expect(boxInDB.packageRace.isTie).toBe(false);
     expect(
       boxInDB.packageRace.endsAt.getTime() -
         boxInDB.packageRace.startedAt.getTime(),
+    ).toBe(PACKAGE_RACE_MAX_DURATION_MS);
+  });
+
+  it('Should not tie the package race time limit to the session reset time', async () => {
+    await starter.start(existingBox._id);
+
+    const boxInDB = await boxModel.findById(existingBox._id).lean();
+
+    expect(
+      boxInDB.sessionResetTime - boxInDB.packageRace.startedAt.getTime(),
     ).toBe(BOX_SESSION_DURATION_MS);
+    expect(boxInDB.packageRace.endsAt.getTime()).toBeLessThan(
+      boxInDB.sessionResetTime,
+    );
   });
 
   it('Should create both package race teams with fixed targets and zeroed scores', async () => {

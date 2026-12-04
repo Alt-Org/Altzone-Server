@@ -1,10 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import { BoxService } from './box.service';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { PackageRaceService } from './packageRace/packageRace.service';
 
 @Injectable()
 export class BoxScheduler {
-  constructor(private readonly boxService: BoxService) {}
+  constructor(
+    private readonly boxService: BoxService,
+    private readonly packageRaceService: PackageRaceService,
+  ) {}
 
   /**
    * Resets testing sessions by deleting all boxes that have reached the end session stage.
@@ -30,6 +34,7 @@ export class BoxScheduler {
       }
 
       if (box.sessionResetTime <= currentTime.getTime()) {
+        await this.packageRaceService.endPackageRaceOnReset(box._id.toString());
         await this.boxService.reset(box._id.toString());
       }
     }

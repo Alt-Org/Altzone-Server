@@ -35,6 +35,7 @@ import { AuthModule } from '../auth/auth.module';
 import { PackageRaceController } from './packageRace/packageRace.controller';
 import { PackageRaceService } from './packageRace/packageRace.service';
 import PackageRaceNotifier from './packageRace/packageRace.notifier';
+import { PackageRaceScheduler } from './packageRace/packageRace.scheduler';
 
 @Module({
   imports: [
@@ -78,6 +79,7 @@ import PackageRaceNotifier from './packageRace/packageRace.notifier';
     UniqueFieldGenerator,
     PackageRaceService,
     PackageRaceNotifier,
+    PackageRaceScheduler,
   ],
   exports: [BoxService, GroupAdminGuard, BoxAuthHandler],
 })

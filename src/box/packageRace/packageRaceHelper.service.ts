@@ -1,8 +1,19 @@
 import { Injectable } from '@nestjs/common';
+import { ObjectId } from 'mongodb';
 import { PackageRace } from './packageRace.schema';
 import { PackageRaceDto } from './dto/packageRace.dto';
 import { PackageRaceTeamDto } from './dto/packageRaceTeam.dto';
 import { PackageRaceTeamResult } from './packageRace.schema';
+import { PackageRaceEndReason } from './enum/packageRaceEndReason.enum';
+import { PackageRaceStatus } from './enum/packageRaceStatus.enum';
+
+/**
+ * Final result of an ended package race.
+ */
+export type PackageRaceOutcome = {
+  winner_id: ObjectId | null;
+  isTie: boolean;
+};
 
 @Injectable()
 export class PackageRaceHelperService {
@@ -27,6 +38,9 @@ export class PackageRaceHelperService {
       startedAt: race.startedAt,
       endsAt: race.endsAt,
       endedAt: race.endedAt ?? null,
+      endReason: race.endReason ?? null,
+      winnerTeamId: race.winner_id ? race.winner_id.toString() : null,
+      isTie: race.isTie ?? false,
       teams: (teams ?? []).map(
         (team): PackageRaceTeamDto => ({
           teamId: team.team_id.toString(),
@@ -35,9 +49,102 @@ export class PackageRaceHelperService {
           targetPoints: team.targetPoints,
           taskPoints: team.taskPoints,
           battlePoints: team.battlePoints,
-          totalPoints: team.taskPoints + team.battlePoints,
+          totalPoints: this.getTotalPoints(team),
         }),
       ),
+    };
+  }
+
+  /**
+   * Package race of a box which session is not started yet.
+   *
+   * @returns a PREPARING package race without times and teams.
+   */
+  getPreparingRace(): PackageRace {
+    return {
+      status: PackageRaceStatus.PREPARING,
+      startedAt: null,
+      endsAt: null,
+      endedAt: null,
+      endReason: null,
+      winner_id: null,
+      isTie: false,
+      teams: [],
+    };
+  }
+
+  /**
+   * Total package race points of the team.
+   *
+   * @param team the package race team
+   * @returns sum of the task and battle points.
+   */
+  getTotalPoints(team: PackageRaceTeamResult): number {
+    return (team.taskPoints ?? 0) + (team.battlePoints ?? 0);
+  }
+
+  /**
+   * Returns the teams which total points have reached their fixed target.
+   *
+   * @param teams the package race teams
+   * @returns teams that have reached their target.
+   */
+  getTeamsWithTargetReached(
+    teams: PackageRaceTeamResult[],
+  ): PackageRaceTeamResult[] {
+    return (teams ?? []).filter(
+      (team) =>
+        team.targetPoints > 0 && this.getTotalPoints(team) >= team.targetPoints,
+    );
+  }
+
+  /**
+   * Checks whether the ACTIVE package race has exceeded its maximum duration.
+   *
+   * @param race the package race
+   * @param now current time
+   * @returns true if the race is ACTIVE and its scheduled end time has passed.
+   */
+  isTimeLimitReached(race: PackageRace, now: Date = new Date()): boolean {
+    if (race.status !== PackageRaceStatus.ACTIVE || !race.endsAt) return false;
+    return new Date(race.endsAt).getTime() <= now.getTime();
+  }
+
+  /**
+   * Resolves the winner of the package race.
+   * Equal total points between the leading teams produce a tie.
+   *
+   * @param teams final standings of the race teams
+   * @param reason why the race ended
+   * @returns the winner team _id or a tie.
+   */
+  resolveOutcome(
+    teams: PackageRaceTeamResult[],
+    reason: PackageRaceEndReason,
+  ): PackageRaceOutcome {
+    const targetReachedTeams = this.getTeamsWithTargetReached(teams);
+    const candidates =
+      reason === PackageRaceEndReason.TARGET_REACHED &&
+      targetReachedTeams.length > 0
+        ? targetReachedTeams
+        : (teams ?? []);
+
+    if (candidates.length === 0) return { winner_id: null, isTie: true };
+
+    const sorted = [...candidates].sort(
+      (a, b) => this.getTotalPoints(b) - this.getTotalPoints(a),
+    );
+    const [leader, runnerUp] = sorted;
+
+    if (
+      runnerUp &&
+      this.getTotalPoints(runnerUp) === this.getTotalPoints(leader)
+    )
+      return { winner_id: null, isTie: true };
+
+    return {
+      winner_id: new ObjectId(leader.team_id.toString()),
+      isTie: false,
     };
   }
 }

@@ -39,6 +39,7 @@ import { Authorize } from '../authorization/decorator/Authorize';
 import { Action } from '../authorization/enum/action.enum';
 import { BoxTestingSessionGuard } from './auth/boxTestingSession.guard';
 import { TokensDto } from '../auth/dto/tokens.dto';
+import { PackageRaceService } from './packageRace/packageRace.service';
 
 @Controller('box')
 @UseGuards(BoxAuthGuard, BoxTestingSessionGuard)
@@ -49,6 +50,7 @@ export class BoxController {
     private readonly boxCreator: BoxCreator,
     private readonly authHandler: BoxAuthHandler,
     private readonly sessionStarter: SessionStarterService,
+    private readonly packageRaceService: PackageRaceService,
   ) {
     this.adminBasicService = new BasicService(groupModel);
   }
@@ -171,6 +173,7 @@ export class BoxController {
   @UniformResponse()
   @IsGroupAdmin()
   async resetTestingSession(@LoggedUser() user: BoxUser) {
+    await this.packageRaceService.endPackageRaceOnReset(user.box_id);
     const [, errors] = await this.service.reset(user.box_id);
 
     if (errors) return [null, errors];

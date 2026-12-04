@@ -5,6 +5,16 @@ import { PackageRaceStatus } from '../../../../box/packageRace/enum/packageRaceS
 import { SessionTaskReward } from '../../../../box/packageRace/sessionTask/sessionTaskReward.type';
 import ServiceError from '../../../../common/service/basicService/ServiceError';
 import { SEReason } from '../../../../common/service/basicService/SEReason';
+import { PackageRaceEndReason } from '../../../../box/packageRace/enum/packageRaceEndReason.enum';
+import PackageRaceNotifier from '../../../../box/packageRace/packageRace.notifier';
+import { Environment } from '../../../../common/service/envHandler/enum/environment.enum';
+import { envVars } from '../../../../common/service/envHandler/envVars';
+import BoxModule from '../../modules/box.module';
+import ClanModule from '../../../clan/modules/clan.module';
+import {
+  createStartedBox,
+  defaultTeams,
+} from '../../data/packageRace/startedBox';
 
 describe('PackageRaceService.publishSessionTaskScore() test suite', () => {
   let service: PackageRaceService;
@@ -120,5 +130,71 @@ describe('PackageRaceService.publishSessionTaskScore() test suite', () => {
       expect.stringContaining('box-1'),
       error,
     );
+  });
+});
+
+describe('PackageRaceService.publishSessionTaskScore() target reached test suite', () => {
+  process.env.ENVIRONMENT = Environment.TESTING_SESSION;
+  envVars.ENVIRONMENT = Environment.TESTING_SESSION;
+
+  let service: PackageRaceService;
+  let raceEnded: jest.SpyInstance;
+
+  const boxModel = BoxModule.getBoxModel();
+  const clanModel = ClanModule.getClanModel();
+
+  const rewardOf = (box_id: string, teamId: string): SessionTaskReward => ({
+    boxId: box_id,
+    teamId,
+    completedByPlayerId: 'player-1',
+    taskType: 'spot_the_glitch',
+    points: 20,
+    awarded: true,
+    reachedMilestones: [],
+  });
+
+  beforeEach(async () => {
+    service = await BoxModule.getPackageRaceService();
+    raceEnded = jest
+      .spyOn(PackageRaceNotifier.prototype, 'raceEnded')
+      .mockImplementation(() => undefined);
+    jest
+      .spyOn(PackageRaceNotifier.prototype, 'scoreUpdated')
+      .mockImplementation(() => undefined);
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await Promise.all([boxModel.deleteMany(), clanModel.deleteMany()]);
+  });
+
+  it('Should end the race when a scored team reaches its target', async () => {
+    const [blue, red] = defaultTeams();
+    const { box_id, clanIds } = await createStartedBox([
+      { ...blue, taskPoints: 5460, battlePoints: 0 },
+      red,
+    ]);
+
+    await service.publishSessionTaskScore(
+      rewardOf(box_id, clanIds[0].toString()),
+    );
+
+    const box = await boxModel.findById(box_id).lean();
+    expect(box.packageRace.status).toBe(PackageRaceStatus.ENDED);
+    expect(box.packageRace.endReason).toBe(PackageRaceEndReason.TARGET_REACHED);
+    expect(box.packageRace.winner_id.toString()).toBe(clanIds[0].toString());
+    expect(raceEnded).toHaveBeenCalledTimes(1);
+  });
+
+  it('Should keep the race ACTIVE if no team has reached its target', async () => {
+    const { box_id, clanIds } = await createStartedBox();
+
+    await service.publishSessionTaskScore(
+      rewardOf(box_id, clanIds[0].toString()),
+    );
+
+    const box = await boxModel.findById(box_id).lean();
+    expect(box.packageRace.status).toBe(PackageRaceStatus.ACTIVE);
+    expect(raceEnded).not.toHaveBeenCalled();
   });
 });

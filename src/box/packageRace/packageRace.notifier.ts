@@ -45,6 +45,10 @@ export type PackageRaceBattleScoreUpdatedPayload = {
   packageRace: PackageRaceDto;
 };
 
+export type PackageRaceEndedPayload = {
+  packageRace: PackageRaceDto;
+};
+
 @Injectable()
 export default class PackageRaceNotifier {
   private readonly group = NotificationGroup.CLAN;
@@ -85,6 +89,24 @@ export default class PackageRaceNotifier {
         MqttNotificationType.PACKAGE_RACE_SCORE_UPDATED,
         { battle, packageRace },
       );
+
+    this.sendToTeams(packageRace, notification);
+  }
+
+  /**
+   * The package race has ended. Both session teams are notified with the
+   * final standings, end reason and the winner (or a tie).
+   *
+   * Topic: /clan/{teamId}/package_race/{boxId}/update
+   *
+   * @param packageRace the ended package race (same as the GET /box/package-race response)
+   */
+  raceEnded(packageRace: PackageRaceDto) {
+    const notification = buildMqttNotification<PackageRaceEndedPayload>(
+      'package_race',
+      MqttNotificationType.PACKAGE_RACE_ENDED,
+      { packageRace },
+    );
 
     this.sendToTeams(packageRace, notification);
   }
