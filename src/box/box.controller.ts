@@ -177,6 +177,8 @@ export class BoxController {
     const [, errors] = await this.service.reset(user.box_id);
 
     if (errors) return [null, errors];
+
+    await this.packageRaceService.publishRaceReset(user.box_id);
   }
 
   /**
@@ -221,6 +223,8 @@ export class BoxController {
   async startTestingSession(@LoggedUser() user: BoxUser) {
     const [, errors] = await this.sessionStarter.start(user.box_id);
     if (errors) return [null, errors];
+
+    await this.packageRaceService.publishRaceStarted(user.box_id);
   }
 
   /**
