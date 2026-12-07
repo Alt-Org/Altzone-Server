@@ -4,7 +4,10 @@ import { NotificationResource } from '../../common/service/notificator/enum/Noti
 import { NotificationStatus } from '../../common/service/notificator/enum/NotificationStatus.enum';
 import { MqttNotificationType } from '../../common/service/notificator/enum/MqttNotificationType.enum';
 import NotificationSender from '../../common/service/notificator/NotificationSender';
-import { buildMqttNotification } from '../../common/service/notificator/type/MqttNotification.type';
+import {
+  buildMqttNotification,
+  MqttNotification,
+} from '../../common/service/notificator/type/MqttNotification.type';
 import { PackageRaceDto } from './dto/packageRace.dto';
 
 /**
@@ -49,35 +52,76 @@ export type PackageRaceEndedPayload = {
   packageRace: PackageRaceDto;
 };
 
+export type PackageRaceStartedPayload = {
+  packageRace: PackageRaceDto;
+};
+
+/**
+ * Payload of the box topic.
+ * Contains only the package race projection, no player-level information.
+ */
+export type PackageRaceDisplayPayload = {
+  packageRace: PackageRaceDto;
+};
+
 @Injectable()
 export default class PackageRaceNotifier {
-  private readonly group = NotificationGroup.CLAN;
   private readonly resource = NotificationResource.PACKAGE_RACE;
+  private readonly topic = 'package_race';
 
   /**
-   * The package race score has changed. Both session teams are notified
-   * so both of them see the current standings.
+   * The package race has started together with the box session.
+   * Both session teams and the box display are notified.
    *
-   * Topic: /clan/{teamId}/package_race/{boxId}/update
+   * Topics:
+   * - /clan/{teamId}/package_race/{boxId}/update
+   * - /box/{boxId}/package_race/{boxId}/update
+   *
+   * @param packageRace the started package race (same as the GET /box/package-race response)
+   */
+  raceStarted(packageRace: PackageRaceDto) {
+    const notification = buildMqttNotification<PackageRaceStartedPayload>(
+      this.topic,
+      MqttNotificationType.PACKAGE_RACE_STARTED,
+      { packageRace },
+    );
+
+    this.sendToTeams(packageRace, notification);
+    this.sendToBox(packageRace, MqttNotificationType.PACKAGE_RACE_STARTED);
+  }
+
+  /**
+   * The package race score has changed. Both session teams and the box display
+   * are notified so all of them see the current standings.
+   *
+   * Topics:
+   * - /clan/{teamId}/package_race/{boxId}/update (includes the session task)
+   * - /box/{boxId}/package_race/{boxId}/update (package race only)
    *
    * @param packageRace the updated package race (same as the GET /box/package-race response)
    * @param sessionTask the session task that changed the score
    */
   scoreUpdated(packageRace: PackageRaceDto, sessionTask: ScoredSessionTask) {
     const notification = buildMqttNotification<PackageRaceScoreUpdatedPayload>(
-      'package_race',
+      this.topic,
       MqttNotificationType.PACKAGE_RACE_SCORE_UPDATED,
       { sessionTask, packageRace },
     );
 
     this.sendToTeams(packageRace, notification);
+    this.sendToBox(
+      packageRace,
+      MqttNotificationType.PACKAGE_RACE_SCORE_UPDATED,
+    );
   }
 
   /**
    * The package race battle points have changed after a session battle.
-   * Both session teams are notified so both of them see the current standings.
+   * Both session teams and the box display are notified so all of them see the current standings.
    *
-   * Topic: /clan/{teamId}/package_race/{boxId}/update
+   * Topics:
+   * - /clan/{teamId}/package_race/{boxId}/update (includes the battle)
+   * - /box/{boxId}/package_race/{boxId}/update (package race only)
    *
    * @param packageRace the updated package race (same as the GET /box/package-race response)
    * @param battle the session battle that changed the score
@@ -85,30 +129,49 @@ export default class PackageRaceNotifier {
   battleScoreUpdated(packageRace: PackageRaceDto, battle: ScoredBattle) {
     const notification =
       buildMqttNotification<PackageRaceBattleScoreUpdatedPayload>(
-        'package_race',
+        this.topic,
         MqttNotificationType.PACKAGE_RACE_SCORE_UPDATED,
         { battle, packageRace },
       );
 
     this.sendToTeams(packageRace, notification);
+    this.sendToBox(
+      packageRace,
+      MqttNotificationType.PACKAGE_RACE_SCORE_UPDATED,
+    );
   }
 
   /**
-   * The package race has ended. Both session teams are notified with the
+   * The package race has ended. Both session teams and the box display are notified with the
    * final standings, end reason and the winner (or a tie).
    *
-   * Topic: /clan/{teamId}/package_race/{boxId}/update
+   * Topics:
+   * - /clan/{teamId}/package_race/{boxId}/update
+   * - /box/{boxId}/package_race/{boxId}/update
    *
    * @param packageRace the ended package race (same as the GET /box/package-race response)
    */
   raceEnded(packageRace: PackageRaceDto) {
     const notification = buildMqttNotification<PackageRaceEndedPayload>(
-      'package_race',
+      this.topic,
       MqttNotificationType.PACKAGE_RACE_ENDED,
       { packageRace },
     );
 
     this.sendToTeams(packageRace, notification);
+    this.sendToBox(packageRace, MqttNotificationType.PACKAGE_RACE_ENDED);
+  }
+
+  /**
+   * The box session was reset and the package race is back in the PREPARING state.
+   * Only the box display is notified (teams are removed by the reset).
+   *
+   * Topic: /box/{boxId}/package_race/{boxId}/update
+   *
+   * @param packageRace the PREPARING package race
+   */
+  raceReset(packageRace: PackageRaceDto) {
+    this.sendToBox(packageRace, MqttNotificationType.PACKAGE_RACE_RESET);
   }
 
   /**
@@ -120,9 +183,27 @@ export default class PackageRaceNotifier {
   private sendToTeams(packageRace: PackageRaceDto, notification: object) {
     for (const team of packageRace.teams) {
       NotificationSender.buildNotification()
-        .addGroup(this.group, team.teamId)
+        .addGroup(NotificationGroup.CLAN, team.teamId)
         .addResource(this.resource, packageRace.boxId)
         .send(NotificationStatus.UPDATE, notification);
     }
+  }
+
+  /**
+   * Send the package race projection to the box topic.
+   *
+   * @param packageRace - valid PackageRaceDto object that contains _id of specified box (boxId)
+   * @param type - type of the notification
+   */
+  private sendToBox(packageRace: PackageRaceDto, type: MqttNotificationType) {
+    const notification: MqttNotification<PackageRaceDisplayPayload> =
+      buildMqttNotification<PackageRaceDisplayPayload>(this.topic, type, {
+        packageRace,
+      });
+
+    NotificationSender.buildNotification()
+      .addGroup(NotificationGroup.BOX, packageRace.boxId)
+      .addResource(this.resource, packageRace.boxId)
+      .send(NotificationStatus.UPDATE, notification);
   }
 }
