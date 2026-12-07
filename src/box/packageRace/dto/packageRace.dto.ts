@@ -65,6 +65,13 @@ export class PackageRaceDto {
   isTie: boolean;
 
   /**
+   * Server time when the package race state was started.
+   * The remaining time can be calculated as endsAt - serverTime.
+   */
+  @Expose()
+  serverTime: Date;
+
+  /**
    * Teams of the package race, empty while the package race is PREPARING
    */
   @Expose()
