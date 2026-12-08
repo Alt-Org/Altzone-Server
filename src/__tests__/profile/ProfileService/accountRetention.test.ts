@@ -2,19 +2,17 @@ import { envVars } from '../../../common/service/envHandler/envVars';
 import { Environment as ServerEnvironment } from '../../../common/service/envHandler/enum/environment.enum';
 import ProfileModule from '../modules/profile.module';
 import { ProfileService } from '../../../profile/profile.service';
-import { Profile } from '../../../profile/profile.schema';
-import { Player } from '../../../player/schemas/player.schema';
-import { ModelName } from '../../../common/enum/modelName.enum';
-import mongoose from 'mongoose';
+import PlayerModule from '../../player/modules/player.module';
 
 describe('ProfileService account retention', () => {
   let service: ProfileService;
   const profiles = ProfileModule.getProfileModel();
-  const players = mongoose.model(ModelName.PLAYER) as mongoose.Model<Player>;
+  let players: ReturnType<typeof PlayerModule.getPlayerModel>;
   const originalEnvironment = envVars.ENVIRONMENT;
 
   beforeEach(async () => {
     service = await ProfileModule.getProfileService();
+    players = PlayerModule.getPlayerModel();
     envVars.ENVIRONMENT = ServerEnvironment.PRODUCTION;
   });
 
