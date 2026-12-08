@@ -41,6 +41,7 @@ export class PackageRaceHelperService {
       endReason: race.endReason ?? null,
       winnerTeamId: race.winner_id ? race.winner_id.toString() : null,
       isTie: race.isTie ?? false,
+      serverTime: new Date(),
       teams: (teams ?? []).map(
         (team): PackageRaceTeamDto => ({
           teamId: team.team_id.toString(),
@@ -50,9 +51,26 @@ export class PackageRaceHelperService {
           taskPoints: team.taskPoints,
           battlePoints: team.battlePoints,
           totalPoints: this.getTotalPoints(team),
+          progressPercent: this.getProgressPercent(team),
         }),
       ),
     };
+  }
+
+  /**
+   * Progress of the team towards its target for the progress bar.
+   *
+   * @param team the package race team
+   * @returns totalPoints / targetPoints as a whole percentage rounded down, clamped to 0-100.
+   * 0 if the team has no target.
+   */
+  getProgressPercent(team: PackageRaceTeamResult): number {
+    if (!team.targetPoints || team.targetPoints <= 0) return 0;
+
+    const percent = Math.floor(
+      (this.getTotalPoints(team) / team.targetPoints) * 100,
+    );
+    return Math.min(100, Math.max(0, percent));
   }
 
   /**
