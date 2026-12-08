@@ -57,4 +57,12 @@ export class PackageRaceTeamDto {
    */
   @Expose()
   totalPoints: number;
+
+  /**
+   * Progress towards the target (totalPoints / targetPoints), clamped 0-100
+   *
+   * @example 2
+   */
+  @Expose()
+  progressPercent: number;
 }

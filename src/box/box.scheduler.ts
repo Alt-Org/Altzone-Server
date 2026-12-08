@@ -35,7 +35,9 @@ export class BoxScheduler {
 
       if (box.sessionResetTime <= currentTime.getTime()) {
         await this.packageRaceService.endPackageRaceOnReset(box._id.toString());
-        await this.boxService.reset(box._id.toString());
+        const [, resetErrors] = await this.boxService.reset(box._id.toString());
+        if (!resetErrors)
+          await this.packageRaceService.publishRaceReset(box._id.toString());
       }
     }
   }

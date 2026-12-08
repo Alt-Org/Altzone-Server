@@ -22,6 +22,7 @@ describe('PackageRaceService.endIfTargetReached() test suite', () => {
     taskPoints: totalPoints,
     battlePoints: 0,
     totalPoints,
+    progressPercent: 0,
   });
 
   const raceOf = (
