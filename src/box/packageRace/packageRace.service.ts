@@ -114,6 +114,54 @@ export class PackageRaceService {
   }
 
   /**
+   * Publishes the started package race to both session teams and the box display.
+   *
+   * @param box_id _id of the box which session was started.
+   */
+  async publishRaceStarted(box_id: string): Promise<void> {
+    try {
+      const [race, errors] = await this.getPackageRace(box_id);
+      if (errors || race.status !== PackageRaceStatus.ACTIVE) {
+        this.logger.warn(
+          `Could not publish package race start of box ${box_id}`,
+        );
+        return;
+      }
+
+      this.notifier.raceStarted(race);
+    } catch (error) {
+      this.logger.error(
+        `Failed to publish package race start of box ${box_id}`,
+        error,
+      );
+    }
+  }
+
+  /**
+   * Publishes the PREPARING package race to the box display after the box session was reset.
+   *
+   * @param box_id _id of the box which session was reset.
+   */
+  async publishRaceReset(box_id: string): Promise<void> {
+    try {
+      const [race, errors] = await this.getPackageRace(box_id);
+      if (errors) {
+        this.logger.warn(
+          `Could not publish package race reset of box ${box_id}`,
+        );
+        return;
+      }
+
+      this.notifier.raceReset(race);
+    } catch (error) {
+      this.logger.error(
+        `Failed to publish package race reset of box ${box_id}`,
+        error,
+      );
+    }
+  }
+
+  /**
    * Reads the package race of the specified box session.
    * While the package race has status ACTIVE, the team points are read live.
    * Once it has status ENDED, the frozen results are returned.
