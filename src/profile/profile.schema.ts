@@ -45,6 +45,15 @@ export class Profile {
   @Prop({ type: Date })
   expiresAt?: Date;
 
+  @Prop({ type: Date })
+  lastLoginAt?: Date;
+
+  @Prop({ type: Date })
+  accountDeletionWarning7DaysSentAt?: Date;
+
+  @Prop({ type: Date })
+  accountDeletionWarning1DaySentAt?: Date;
+
   Player?: Player;
 
   _id: string;
