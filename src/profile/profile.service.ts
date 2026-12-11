@@ -28,8 +28,30 @@ import { createHash } from 'crypto';
 import { JwtService } from '@nestjs/jwt';
 import { UpdateProfileDto } from './dto/updateProfile.dto';
 import { RecoveryConstants } from './const/recoveryConst';
-import { Environment } from '../common/enum/environment.enum';
+import { Environment as ServerEnvironment } from '../common/service/envHandler/enum/environment.enum';
+import { Environment as GameEnvironment } from '../common/enum/environment.enum';
 import { CreatePlayerDto } from '../player/dto/createPlayer.dto';
+import { NotificationGroup } from '../common/service/notificator/enum/NotificationGroup.enum';
+import { NotificationResource } from '../common/service/notificator/enum/NotificationResource.enum';
+import { NotificationStatus } from '../common/service/notificator/enum/NotificationStatus.enum';
+import { MqttNotificationType } from '../common/service/notificator/enum/MqttNotificationType.enum';
+import NotificationSender from '../common/service/notificator/NotificationSender';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function addCalendarMonths(date: Date, months: number): Date {
+  const result = new Date(date);
+  const day = result.getDate();
+  result.setDate(1);
+  result.setMonth(result.getMonth() + months);
+  const lastDayOfTargetMonth = new Date(
+    result.getFullYear(),
+    result.getMonth() + 1,
+    0,
+  ).getDate();
+  result.setDate(Math.min(day, lastDayOfTargetMonth));
+  return result;
+}
 
 const ARGON2_CONFIG = {
   type: argon2.argon2id,
@@ -60,6 +82,115 @@ export class ProfileService
   public readonly refsInModel: ModelName[];
   public readonly modelName: ModelName;
   public readonly basicService: BasicService;
+
+  async updateLastLogin(
+    profileId: string,
+    lastLoginAt = new Date(),
+    session?: ClientSession,
+  ) {
+    return this.basicService.updateOne(
+      {
+        $set: { lastLoginAt },
+        $unset: {
+          accountDeletionWarning7DaysSentAt: 1,
+          accountDeletionWarning1DaySentAt: 1,
+        },
+      },
+      { filter: { _id: profileId }, session },
+    );
+  }
+
+  async getAccountDeletionWarning(profileId: string) {
+    const profile = await this.model
+      .findById(profileId)
+      .select(
+        'lastLoginAt accountDeletionWarning7DaysSentAt accountDeletionWarning1DaySentAt',
+      )
+      .lean();
+    if (!profile?.lastLoginAt) return undefined;
+
+    const scheduledDeletionAt = addCalendarMonths(profile.lastLoginAt, 6);
+    const now = new Date();
+    const daysRemaining = Math.ceil(
+      (scheduledDeletionAt.getTime() - now.getTime()) / DAY_MS,
+    );
+    if (
+      daysRemaining > 7 ||
+      (daysRemaining > 1 && !profile.accountDeletionWarning7DaysSentAt) ||
+      (daysRemaining <= 1 && !profile.accountDeletionWarning1DaySentAt)
+    )
+      return undefined;
+    return { scheduledDeletionAt, daysRemaining };
+  }
+
+  async runAccountRetention(now = new Date()): Promise<void> {
+    if (envVars.ENVIRONMENT !== ServerEnvironment.PRODUCTION) return;
+
+    const staleBefore = addCalendarMonths(now, -6);
+    const candidates = await this.model
+      .find({ lastLoginAt: { $exists: true, $lte: staleBefore } })
+      .select('_id lastLoginAt')
+      .lean();
+
+    for (const profile of candidates) {
+      const lastLoginAt = profile.lastLoginAt;
+      if (!lastLoginAt) continue;
+      const scheduledDeletionAt = addCalendarMonths(lastLoginAt, 6);
+      const daysRemaining = Math.ceil(
+        (scheduledDeletionAt.getTime() - now.getTime()) / DAY_MS,
+      );
+
+      if (daysRemaining <= 7 && daysRemaining > 0) {
+        const warningField =
+          daysRemaining > 1
+            ? 'accountDeletionWarning7DaysSentAt'
+            : 'accountDeletionWarning1DaySentAt';
+        const sentAt = await this.model.findOneAndUpdate(
+          {
+            _id: profile._id,
+            lastLoginAt,
+            [warningField]: { $exists: false },
+          },
+          { $set: { [warningField]: now } },
+          { new: false },
+        );
+        if (sentAt) {
+          NotificationSender.buildNotification()
+            .addGroup(NotificationGroup.PLAYER, profile._id.toString())
+            .addResource(NotificationResource.ACCOUNT, profile._id.toString())
+            .send(NotificationStatus.NEW, {
+              type: MqttNotificationType.ACCOUNT_DELETION_WARNING,
+              payload: { scheduledDeletionAt, daysRemaining },
+            });
+        }
+        continue;
+      }
+
+      if (daysRemaining > 0) continue;
+
+      const session = await this.model.db.startSession();
+      try {
+        await session.withTransaction(async () => {
+          const current = await this.model
+            .findOne({ _id: profile._id, lastLoginAt })
+            .session(session);
+          if (!current) return;
+
+          const deletion = await this.model.deleteOne(
+            { _id: current._id, lastLoginAt },
+            { session },
+          );
+          if (deletion.deletedCount === 0) return;
+
+          await this.clearCollectionReferences(
+            current._id as unknown as Types.ObjectId,
+          );
+        });
+      } finally {
+        await session.endSession();
+      }
+    }
+  }
 
   /**
    * Read Profile from DB.
@@ -146,9 +277,9 @@ export class ProfileService
       profile.securityAnswer = hashedAnswer;
     }
 
-    const environment = profile.environment ?? Environment.OPEN_DEMO;
+    const environment = profile.environment;
 
-    if (environment === Environment.TEACHING_DEMO) {
+    if (environment === GameEnvironment.TEACHING_DEMO) {
       const expirationDate = new Date(Date.now() + 1000 * 60 * 60); // 1 hour
       const expiresAt = expirationDate;
       profile.expiresAt = expiresAt;
@@ -179,13 +310,13 @@ export class ProfileService
       .slice(0, 8);
     const username = prefix + '-' + uniqueIdentifier;
     const isGuest = true;
-    const environment = Environment.OPEN_DEMO;
+    const environment = undefined; // I think we'll remove environment field in the future
 
     const [createdProfile, errors] = await this.createWithHashedPassword({
       username,
       password,
       isGuest: isGuest,
-      environment: environment,
+      ...(environment ? { environment } : {}),
     } as CreateProfileDto);
 
     if (errors) return [null, errors];
@@ -196,7 +327,9 @@ export class ProfileService
         name: username,
         uniqueIdentifier: username,
         backpackCapacity: 0,
-        environment: createdProfile.environment,
+        ...(createdProfile.environment
+          ? { environment: createdProfile.environment }
+          : {}),
       } as CreatePlayerDto);
     } catch (e) {
       await this.deleteOneById(createdProfile._id);
@@ -207,7 +340,7 @@ export class ProfileService
       {
         username: username,
         password: password,
-        environment: environment,
+        environment,
       } as GuestProfileDto,
       null,
     ];
