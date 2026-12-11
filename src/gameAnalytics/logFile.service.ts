@@ -1,13 +1,22 @@
 import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
 import ServiceError from '../common/service/basicService/ServiceError';
 import { SEReason } from '../common/service/basicService/SEReason';
+import { convertMongooseToServiceErrors } from '../common/service/basicService/BasicService';
+import { IServiceReturn } from '../common/service/basicService/IService';
 import { createClient, WebDAVClient } from 'webdav';
 import { envVars } from '../common/service/envHandler/envVars';
 import { Readable } from 'stream';
+import { ModelName } from '../common/enum/modelName.enum';
+import { GameAnalyticsLogFile } from './gameAnalyticsLogFile.schema';
 
 @Injectable()
 export class LogFileService {
-  constructor() {
+  constructor(
+    @InjectModel(ModelName.GAME_ANALYTICS_LOG_FILE)
+    private readonly logFileModel: Model<GameAnalyticsLogFile>,
+  ) {
     this.initializeWebDavClient();
   }
   private client: WebDAVClient;
@@ -17,9 +26,13 @@ export class LogFileService {
   /**
    * Saves the provided file to the own cloud via WebDAV in the designated folder.
    *
+   * If the file is uploaded during a box testing session, its location is recorded
+   * before the upload, so that it can be deleted together with the box session data.
+   *
    * @param fileToSave - The file to save.
    * @param player_id - The player's unique identifier to be included in the file name.
    * @param battleId - The battle id to which battle belongs to
+   * @param box_id - _id of the box session the player belongs to
    * @returns A tuple with first element set to _true_ if file was saved
    *
    *          or _array of ServiceErrors_ as a second element
@@ -28,10 +41,26 @@ export class LogFileService {
     fileToSave: Express.Multer.File,
     player_id: string,
     battleId?: string,
+    box_id?: string,
   ) {
     if (!battleId) battleId = Date.now().toString();
     const folderPath = this.getFolderPath(battleId);
     const filePath = this.getFilePath(battleId, player_id);
+
+    let record_id: unknown = null;
+    if (box_id) {
+      try {
+        const record = await this.logFileModel.create({
+          box_id,
+          player_id,
+          battleId,
+          filePath,
+        });
+        record_id = record._id;
+      } catch (error) {
+        return [null, convertMongooseToServiceErrors(error)];
+      }
+    }
 
     try {
       const isFileFolderExist = await this.client.exists(folderPath);
@@ -39,6 +68,8 @@ export class LogFileService {
         //Notice that the "logFilesRootFolder" folder must be already created manually in own cloud
         await this.client.createDirectory(folderPath, { recursive: true });
     } catch (error) {
+      // Nothing was uploaded, the record points to no file
+      await this.deleteRecord(record_id);
       return [
         null,
         [
@@ -61,7 +92,8 @@ export class LogFileService {
         },
       );
 
-      if (!isSuccess)
+      if (!isSuccess) {
+        await this.discardRecordOfFailedUpload(record_id, filePath, null);
         return [
           null,
           [
@@ -71,9 +103,11 @@ export class LogFileService {
             }),
           ],
         ];
+      }
 
       return [true, null];
     } catch (error: any) {
+      await this.discardRecordOfFailedUpload(record_id, filePath, error);
       return [
         null,
         [
@@ -85,6 +119,164 @@ export class LogFileService {
         ],
       ];
     }
+  }
+
+  /**
+   * Deletes all log files uploaded during the box session from the own cloud
+   * and their location records.
+   *
+   * @param box_id _id of the box session
+   * @returns true if all files were deleted or ServiceErrors.
+   */
+  async deleteBoxFiles(box_id: string): Promise<IServiceReturn<true>> {
+    let records: (GameAnalyticsLogFile & { _id: unknown })[];
+    try {
+      records = await this.logFileModel
+        .find({ box_id })
+        .lean<(GameAnalyticsLogFile & { _id: unknown })[]>()
+        .exec();
+    } catch (error) {
+      return [null, convertMongooseToServiceErrors(error)];
+    }
+
+    const errors: ServiceError[] = [];
+    const folders = new Set<string>();
+
+    for (const record of records) {
+      try {
+        await this.deleteIfExists(record.filePath);
+        await this.logFileModel.deleteOne({ _id: record._id });
+        folders.add(this.getParentFolder(record.filePath));
+      } catch (error) {
+        errors.push(
+          new ServiceError({
+            reason: SEReason.UNEXPECTED,
+            field: 'filePath',
+            value: record.filePath,
+            message: 'Could not delete the log file',
+            additional: this.getWebDavErrorData(error),
+          }),
+        );
+      }
+    }
+
+    for (const folder of folders) await this.deleteFolderIfEmpty(folder);
+
+    if (errors.length !== 0) return [null, errors];
+
+    return [true, null];
+  }
+
+  /**
+   * Removes the location record of a file whose upload failed so the box
+   * session cleanup is not blocked by a file which was never stored.
+   *
+   * @param record_id _id of the record, null if the file was not recorded
+   * @param filePath path of the file
+   * @param uploadError error of the upload, null if the upload failed
+   */
+  private async discardRecordOfFailedUpload(
+    record_id: unknown,
+    filePath: string,
+    uploadError: unknown,
+  ) {
+    if (!record_id) return;
+
+    if (!this.isUploadCertainlyFailed(uploadError)) {
+      try {
+        await this.deleteIfExists(filePath);
+      } catch {
+        return;
+      }
+    }
+
+    await this.deleteRecord(record_id);
+  }
+
+  /**
+   * Checks whether the upload error means that no file was stored:
+   * the server answered with an error status, or the connection was not established.
+   *
+   * @param error the upload error
+   */
+  private isUploadCertainlyFailed(error: any) {
+    if (!error) return false;
+    if (typeof this.getErrorStatus(error) === 'number') return true;
+
+    const code = error.code ?? error.cause?.code;
+    return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH'].includes(
+      code,
+    );
+  }
+
+  /**
+   * Deletes the location record.
+   *
+   * @param record_id _id of the record, null if no record
+   */
+  private async deleteRecord(record_id: unknown) {
+    if (!record_id) return;
+    try {
+      await this.logFileModel.deleteOne({ _id: record_id });
+    } catch {
+      return;
+    }
+  }
+
+  /**
+   * Deletes the file or folder from the own cloud. A missing file is not an error.
+   *
+   * @param path path of the file or folder
+   */
+  private async deleteIfExists(path: string) {
+    try {
+      await this.client.deleteFile(path);
+    } catch (error) {
+      if (this.isNotFoundError(error)) return;
+      throw error;
+    }
+  }
+
+  /**
+   * Deletes the folder if it has no files left.
+   *
+   * @param folderPath path of the folder
+   */
+  private async deleteFolderIfEmpty(folderPath: string) {
+    try {
+      const contents = await this.client.getDirectoryContents(folderPath);
+      if (Array.isArray(contents) && contents.length === 0)
+        await this.deleteIfExists(folderPath);
+    } catch {
+      return;
+    }
+  }
+
+  /**
+   * Checks whether the WebDAV error means the resource does not exist.
+   *
+   * @param error the WebDAV error
+   */
+  private isNotFoundError(error: any) {
+    return this.getErrorStatus(error) === 404;
+  }
+
+  /**
+   * Gets the HTTP status of the WebDAV error, if the server answered.
+   *
+   * @param error the WebDAV error
+   */
+  private getErrorStatus(error: any): number | undefined {
+    return error?.status ?? error?.response?.status;
+  }
+
+  /**
+   * Gets the folder path of the file path.
+   *
+   * @param filePath path of the file
+   */
+  private getParentFolder(filePath: string) {
+    return filePath.substring(0, filePath.lastIndexOf('/'));
   }
 
   /**
@@ -118,10 +310,17 @@ export class LogFileService {
    * Extracts the error data from the WebDAV error response.
    *
    * @param error - The error object to extract information from.
-   * @returns The response data from the WebDAV error, or null if not available.
+   * @returns The response data from the WebDAV error, otherwise its status or cause, or null if not available.
    */
   private getWebDavErrorData(error: any) {
-    return error?.response?.data ?? null;
+    if (error?.response?.data) return error.response.data;
+
+    const status = this.getErrorStatus(error);
+    if (typeof status === 'number')
+      return `OwnCloud responded with status ${status}`;
+
+    const cause = error?.cause?.code ?? error?.code ?? error?.message;
+    return cause ? `OwnCloud could not be reached: ${cause}` : null;
   }
 
   /**

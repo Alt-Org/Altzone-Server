@@ -17,6 +17,7 @@ import { LogFileService } from './logFile.service';
 import { BattleIdHeader } from './decorator/BattleIdHeader.decorator';
 import { envVars } from '../common/service/envHandler/envVars';
 import ApiResponseDescription from '../common/swagger/response/ApiResponseDescription';
+import { BoxUser } from '../box/auth/BoxUser';
 
 @Controller('gameAnalytics')
 export class GameAnalyticsController {
@@ -75,10 +76,14 @@ export class GameAnalyticsController {
         ],
       ];
 
+    // In TESTING_SESSION the user is a box user, the file is then removed with the box session data
+    const box_id = (user as Partial<BoxUser>).box_id ?? undefined;
+
     const [, errors] = await this.logFileService.saveFile(
       file,
       user.player_id,
       battleId,
+      box_id,
     );
     if (errors) return [null, errors];
   }
