@@ -87,6 +87,17 @@ describe('PackageRaceService.publishSessionTaskScore() test suite', () => {
     expect(sessionTask).not.toHaveProperty('boxId');
   });
 
+  it.each([PackageRaceStatus.ENDED, PackageRaceStatus.PREPARING])(
+    'Should not notify if the package race is %s',
+    async (status) => {
+      getPackageRace.mockResolvedValue([{ ...race, status }, null]);
+
+      await service.publishSessionTaskScore(reward);
+
+      expect(notifier.scoreUpdated).not.toHaveBeenCalled();
+    },
+  );
+
   it('Should not notify and log a warning if the package race could not be read', async () => {
     getPackageRace.mockResolvedValue([
       null,
