@@ -15,6 +15,7 @@ import { TesterAccountService } from '../../../box/accountClaimer/testerAccount.
 import AccountClaimerService from '../../../box/accountClaimer/accountClaimer.service';
 import UniqueFieldGenerator from '../../../box/util/UniqueFieldGenerator';
 import { PackageRaceService } from '../../../box/packageRace/packageRace.service';
+import { BoxSessionCleanupService } from '../../../box/sessionCleanup/boxSessionCleanup.service';
 
 export default class BoxModule {
   private constructor() {}
@@ -85,5 +86,10 @@ export default class BoxModule {
   static async getPackageRaceService() {
     const module = await BoxCommonModule.getModule();
     return module.resolve(PackageRaceService);
+  }
+
+  static async getBoxSessionCleanupService() {
+    const module = await BoxCommonModule.getModule();
+    return module.resolve(BoxSessionCleanupService);
   }
 }
