@@ -40,6 +40,7 @@ import { Action } from '../authorization/enum/action.enum';
 import { BoxTestingSessionGuard } from './auth/boxTestingSession.guard';
 import { TokensDto } from '../auth/dto/tokens.dto';
 import { PackageRaceService } from './packageRace/packageRace.service';
+import { BoxSessionCleanupService } from './sessionCleanup/boxSessionCleanup.service';
 
 @Controller('box')
 @UseGuards(BoxAuthGuard, BoxTestingSessionGuard)
@@ -51,6 +52,7 @@ export class BoxController {
     private readonly authHandler: BoxAuthHandler,
     private readonly sessionStarter: SessionStarterService,
     private readonly packageRaceService: PackageRaceService,
+    private readonly sessionCleanup: BoxSessionCleanupService,
   ) {
     this.adminBasicService = new BasicService(groupModel);
   }
@@ -173,12 +175,8 @@ export class BoxController {
   @UniformResponse()
   @IsGroupAdmin()
   async resetTestingSession(@LoggedUser() user: BoxUser) {
-    await this.packageRaceService.endPackageRaceOnReset(user.box_id);
-    const [, errors] = await this.service.reset(user.box_id);
-
+    const [, errors] = await this.sessionCleanup.resetSession(user.box_id);
     if (errors) return [null, errors];
-
-    await this.packageRaceService.publishRaceReset(user.box_id);
   }
 
   /**
@@ -198,7 +196,7 @@ export class BoxController {
   @IsGroupAdmin()
   @UniformResponse()
   async deleteBoxAndAdmin(@LoggedUser() user: BoxUser) {
-    const [, errors] = await this.service.deleteBox(user.box_id);
+    const [, errors] = await this.sessionCleanup.deleteSession(user.box_id);
     if (errors) return [null, errors];
   }
 
@@ -314,7 +312,7 @@ export class BoxController {
   @NoAuth()
   @UniformResponse(ModelName.BOX)
   async deleteBox(@Param() param: _idDto) {
-    const [, errors] = await this.service.deleteBox(param._id);
+    const [, errors] = await this.sessionCleanup.deleteSession(param._id);
 
     if (errors) return [null, errors];
   }

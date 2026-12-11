@@ -28,11 +28,6 @@ import {
 import { ObjectId } from 'mongodb';
 import { SessionStage } from './enum/SessionStage.enum';
 import { Profile } from '../profile/profile.schema';
-import {
-  cancelTransaction,
-  endTransaction,
-  initializeSession,
-} from '../common/function/Transactions';
 import { CreateBoxDto } from './dto/createBox.dto';
 import {
   BOX_SESSION_MAX_PARTICIPANTS,
@@ -251,9 +246,13 @@ export class BoxService {
   }
 
   /**
-   * Resets testing session.
+   * Removes the MongoDB data of the testing session and returns the box to the PREPARING stage.
    *
    * That means removing all the data associated with the box created after the stage 2.
+   * The box, group admin, admin player and profile and the testers' feedback are kept.
+   *
+   * Notice that this method removes only the MongoDB data. Use BoxSessionCleanupService
+   * to reset the whole session, including Redis and external analytics storage.
    *
    * @param box_id _id of the box, which data should be reset
    *
@@ -270,9 +269,6 @@ export class BoxService {
     const [box, readErrors] = await this.basicService.readOneById(parsed_id);
     if (readErrors) return [null, readErrors];
 
-    const [session, initErrors] = await initializeSession(this.connection);
-    if (!session) return [null, initErrors];
-
     const [, clearingErrors] = await this.clearSession(parsed_id, [
       ModelName.BOX,
       ModelName.GROUP_ADMIN,
@@ -280,10 +276,7 @@ export class BoxService {
       ModelName.PLAYER,
       ModelName.PROFILE,
     ]);
-
-    if (clearingErrors) {
-      return await cancelTransaction(session, clearingErrors);
-    }
+    if (clearingErrors) return [null, clearingErrors];
 
     const [, adminProfileErrors] = await this.clearBoxCollection<Profile>(
       parsed_id,
@@ -292,10 +285,7 @@ export class BoxService {
         filter: { _id: { $ne: box.adminProfile_id } },
       },
     );
-
-    if (adminProfileErrors) {
-      return await cancelTransaction(session, adminProfileErrors);
-    }
+    if (adminProfileErrors) return [null, adminProfileErrors];
 
     const [, adminPlayerErrors] = await this.clearBoxCollection<Player>(
       parsed_id,
@@ -304,10 +294,7 @@ export class BoxService {
         filter: { _id: { $ne: box.adminPlayer_id } },
       },
     );
-
-    if (adminPlayerErrors) {
-      return await cancelTransaction(session, adminPlayerErrors);
-    }
+    if (adminPlayerErrors) return [null, adminPlayerErrors];
 
     const [, boxUpdateErrors] = await this.basicService.updateOneById<
       Partial<Box>
@@ -320,23 +307,17 @@ export class BoxService {
       accountClaimersIds: [],
       packageRace: null,
     });
-    if (boxUpdateErrors) {
-      return await cancelTransaction(session, boxUpdateErrors);
-    }
+    if (boxUpdateErrors) return [null, boxUpdateErrors];
 
-    const occurredErrors = [
-      ...(clearingErrors ?? []),
-      ...(adminProfileErrors ?? []),
-      ...(adminPlayerErrors ?? []),
-    ];
-    if (occurredErrors.length !== 0)
-      return await cancelTransaction(session, occurredErrors);
-
-    return await endTransaction(session);
+    return [true, null];
   }
 
   /**
-   * Deletes the box and group admin and all the associated data.
+   * Deletes the box and group admin and all the associated MongoDB data.
+   * The testers' feedback is kept.
+   *
+   * Notice that this method removes only the MongoDB data. Use BoxSessionCleanupService
+   * to delete the whole session including Redis and external analytics storage.
    *
    * @param boxId - The ID of the box to delete.
    * @returns void promise.
