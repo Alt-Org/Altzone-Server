@@ -8,8 +8,8 @@ import { envVars } from '../../../common/service/envHandler/envVars';
 import PackageRaceNotifier from '../../../box/packageRace/packageRace.notifier';
 import { PackageRaceStatus } from '../../../box/packageRace/enum/packageRaceStatus.enum';
 import { PackageRaceEndReason } from '../../../box/packageRace/enum/packageRaceEndReason.enum';
-import { SessionStage } from '../../../box/enum/SessionStage.enum';
 import ServiceError from '../../../common/service/basicService/ServiceError';
+import { SessionStage } from '../../../box/enum/SessionStage.enum';
 import { SEReason } from '../../../common/service/basicService/SEReason';
 import { getNonExisting_id } from '../../test_utils/util/getNonExisting_id';
 import {
