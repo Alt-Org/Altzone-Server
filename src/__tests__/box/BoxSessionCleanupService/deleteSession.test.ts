@@ -6,8 +6,8 @@ import { BoxSessionCleanupService } from '../../../box/sessionCleanup/boxSession
 import { Environment } from '../../../common/service/envHandler/enum/environment.enum';
 import { envVars } from '../../../common/service/envHandler/envVars';
 import PackageRaceNotifier from '../../../box/packageRace/packageRace.notifier';
-import ServiceError from '../../../common/service/basicService/ServiceError';
 import { SEReason } from '../../../common/service/basicService/SEReason';
+import ServiceError from '../../../common/service/basicService/ServiceError';
 import { getNonExisting_id } from '../../test_utils/util/getNonExisting_id';
 import {
   createBoxSession,
