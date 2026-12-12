@@ -28,6 +28,11 @@ import {
 import { ObjectId } from 'mongodb';
 import { SessionStage } from './enum/SessionStage.enum';
 import { Profile } from '../profile/profile.schema';
+import {
+  cancelTransaction,
+  endTransaction,
+  initializeSession,
+} from '../common/function/Transactions';
 import { CreateBoxDto } from './dto/createBox.dto';
 import {
   BOX_SESSION_MAX_PARTICIPANTS,
@@ -269,6 +274,9 @@ export class BoxService {
     const [box, readErrors] = await this.basicService.readOneById(parsed_id);
     if (readErrors) return [null, readErrors];
 
+    const [session, initErrors] = await initializeSession(this.connection);
+    if (!session) return [null, initErrors];
+
     const [, clearingErrors] = await this.clearSession(parsed_id, [
       ModelName.BOX,
       ModelName.GROUP_ADMIN,
@@ -276,7 +284,10 @@ export class BoxService {
       ModelName.PLAYER,
       ModelName.PROFILE,
     ]);
-    if (clearingErrors) return [null, clearingErrors];
+
+    if (clearingErrors) {
+      return await cancelTransaction(session, clearingErrors);
+    }
 
     const [, adminProfileErrors] = await this.clearBoxCollection<Profile>(
       parsed_id,
@@ -285,7 +296,10 @@ export class BoxService {
         filter: { _id: { $ne: box.adminProfile_id } },
       },
     );
-    if (adminProfileErrors) return [null, adminProfileErrors];
+
+    if (adminProfileErrors) {
+      return await cancelTransaction(session, adminProfileErrors);
+    }
 
     const [, adminPlayerErrors] = await this.clearBoxCollection<Player>(
       parsed_id,
@@ -294,7 +308,10 @@ export class BoxService {
         filter: { _id: { $ne: box.adminPlayer_id } },
       },
     );
-    if (adminPlayerErrors) return [null, adminPlayerErrors];
+
+    if (adminPlayerErrors) {
+      return await cancelTransaction(session, adminPlayerErrors);
+    }
 
     const [, boxUpdateErrors] = await this.basicService.updateOneById<
       Partial<Box>
@@ -307,9 +324,19 @@ export class BoxService {
       accountClaimersIds: [],
       packageRace: null,
     });
-    if (boxUpdateErrors) return [null, boxUpdateErrors];
+    if (boxUpdateErrors) {
+      return await cancelTransaction(session, boxUpdateErrors);
+    }
 
-    return [true, null];
+    const occurredErrors = [
+      ...(clearingErrors ?? []),
+      ...(adminProfileErrors ?? []),
+      ...(adminPlayerErrors ?? []),
+    ];
+    if (occurredErrors.length !== 0)
+      return await cancelTransaction(session, occurredErrors);
+
+    return await endTransaction(session);
   }
 
   /**
