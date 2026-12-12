@@ -11,6 +11,16 @@ import { Readable } from 'stream';
 import { ModelName } from '../common/enum/modelName.enum';
 import { GameAnalyticsLogFile } from './gameAnalyticsLogFile.schema';
 
+type WebDavError = {
+  status?: number;
+  response?: { status?: number; data?: unknown };
+  code?: string;
+  cause?: { code?: string };
+  message?: string;
+};
+
+const WebDavErrors = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH'];
+
 @Injectable()
 export class LogFileService {
   constructor(
@@ -106,7 +116,7 @@ export class LogFileService {
       }
 
       return [true, null];
-    } catch (error: any) {
+    } catch (error) {
       await this.discardRecordOfFailedUpload(record_id, filePath, error);
       return [
         null,
@@ -199,14 +209,12 @@ export class LogFileService {
    *
    * @param error the upload error
    */
-  private isUploadCertainlyFailed(error: any) {
+  private isUploadCertainlyFailed(error: unknown) {
     if (!error) return false;
     if (typeof this.getErrorStatus(error) === 'number') return true;
 
-    const code = error.code ?? error.cause?.code;
-    return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH'].includes(
-      code,
-    );
+    const { code, cause } = this.toWebDavError(error);
+    return WebDavErrors.includes(code ?? cause?.code);
   }
 
   /**
@@ -257,7 +265,7 @@ export class LogFileService {
    *
    * @param error the WebDAV error
    */
-  private isNotFoundError(error: any) {
+  private isNotFoundError(error: unknown) {
     return this.getErrorStatus(error) === 404;
   }
 
@@ -266,8 +274,21 @@ export class LogFileService {
    *
    * @param error the WebDAV error
    */
-  private getErrorStatus(error: any): number | undefined {
-    return error?.status ?? error?.response?.status;
+  private getErrorStatus(error: unknown): number | undefined {
+    const { status, response } = this.toWebDavError(error);
+    return status ?? response?.status;
+  }
+
+  /**
+   * Reads the thrown error oject as a WebDAV error.
+   *
+   * @param error the thrown value
+   * @returns the error as WebDavError object or an empty object if the thrown value isn't an object
+   */
+  private toWebDavError(error: unknown): WebDavError {
+    return error && typeof error === 'object' && error !== null
+      ? (error as WebDavError)
+      : {};
   }
 
   /**
@@ -312,15 +333,16 @@ export class LogFileService {
    * @param error - The error object to extract information from.
    * @returns The response data from the WebDAV error, otherwise its status or cause, or null if not available.
    */
-  private getWebDavErrorData(error: any) {
-    if (error?.response?.data) return error.response.data;
+  private getWebDavErrorData(error: unknown) {
+    const { response, cause, code, message } = this.toWebDavError(error);
+    if (response?.data) return response.data;
 
     const status = this.getErrorStatus(error);
     if (typeof status === 'number')
       return `OwnCloud responded with status ${status}`;
 
-    const cause = error?.cause?.code ?? error?.code ?? error?.message;
-    return cause ? `OwnCloud could not be reached: ${cause}` : null;
+    const reason = cause?.code ?? code ?? message;
+    return reason ? `OwnCloud could not be reached: ${reason}` : null;
   }
 
   /**
