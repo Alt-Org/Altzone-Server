@@ -35,6 +35,29 @@ import { GameSchema } from '../../../gameData/game.schema';
 import { AuthModule } from '../../../auth/auth.module';
 import { PackageRaceService } from '../../../box/packageRace/packageRace.service';
 import PackageRaceNotifier from '../../../box/packageRace/packageRace.notifier';
+import { BoxSessionCleanupService } from '../../../box/sessionCleanup/boxSessionCleanup.service';
+import { MatchmakingService } from '../../../matchmaking/matchmaking.service';
+import { OnlinePlayersService } from '../../../onlinePlayers/onlinePlayers.service';
+import { LogFileService } from '../../../gameAnalytics/logFile.service';
+import { MatchmakingMatchHistorySchema } from '../../../matchmaking/schema/matchmakingMatchHistory.schema';
+import { GameAnalyticsLogFileSchema } from '../../../gameAnalytics/gameAnalyticsLogFile.schema';
+
+/**
+ * Fakes of the services of other modules used by the box session cleanup.
+ * Their own behaviour is tested in their modules' test suites.
+ */
+export const sessionCleanupFakes = {
+  matchmakingService: {
+    removePlayersState: jest.fn(async () => undefined) as jest.Mock,
+    deleteMatchHistoryOfPlayers: jest.fn(async () => [true, null]) as jest.Mock,
+  },
+  onlinePlayersService: {
+    removePlayersOnline: jest.fn(async () => undefined) as jest.Mock,
+  },
+  logFileService: {
+    deleteBoxFiles: jest.fn(async () => [true, null]) as jest.Mock,
+  },
+};
 
 export default class BoxCommonModule {
   private constructor() {}
@@ -57,6 +80,14 @@ export default class BoxCommonModule {
             { name: ModelName.STOCK, schema: StockSchema },
             { name: ModelName.ITEM, schema: ItemSchema },
             { name: ModelName.GAME, schema: GameSchema },
+            {
+              name: ModelName.MATCHMAKING_MATCH_HISTORY,
+              schema: MatchmakingMatchHistorySchema,
+            },
+            {
+              name: ModelName.GAME_ANALYTICS_LOG_FILE,
+              schema: GameAnalyticsLogFileSchema,
+            },
           ]),
           JwtModule.register({
             global: true,
@@ -88,6 +119,19 @@ export default class BoxCommonModule {
           UniqueFieldGenerator,
           PackageRaceService,
           PackageRaceNotifier,
+          BoxSessionCleanupService,
+          {
+            provide: MatchmakingService,
+            useValue: sessionCleanupFakes.matchmakingService,
+          },
+          {
+            provide: OnlinePlayersService,
+            useValue: sessionCleanupFakes.onlinePlayersService,
+          },
+          {
+            provide: LogFileService,
+            useValue: sessionCleanupFakes.logFileService,
+          },
         ],
       }).compile();
 

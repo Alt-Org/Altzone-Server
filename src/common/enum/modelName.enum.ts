@@ -45,4 +45,5 @@ export enum ModelName {
   SESSION_TASK_COMPLETION = 'SessionTaskCompletion',
   PACKAGE_RACE_BATTLE_RESULT = 'PackageRaceBattleResult',
   MATCHMAKING_MATCH_HISTORY = 'MatchmakingMatchHistory',
+  GAME_ANALYTICS_LOG_FILE = 'GameAnalyticsLogFile',
 }
