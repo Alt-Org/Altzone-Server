@@ -9,7 +9,9 @@ import { MqttNotificationType } from '../common/service/notificator/enum/MqttNot
 import ServiceError from '../common/service/basicService/ServiceError';
 import { SEReason } from '../common/service/basicService/SEReason';
 import { IServiceReturn } from '../common/service/basicService/IService';
+import { convertMongooseToServiceErrors } from '../common/service/basicService/BasicService';
 import { PlayerService } from '../player/player.service';
+import isTestingSession from '../box/util/isTestingSession';
 import { AvatarDto } from '../player/dto/avatar.dto';
 import {
   CreateMatchmakingInviteDto,
@@ -1224,6 +1226,132 @@ export class MatchmakingService {
   }
 
   /**
+   * Removes all Redis matchmaking state of the specified players.
+   * Used when the players are deleted for example when a box session is reset.
+   *
+   * @param playerIds _ids of the players whose state should be removed
+   */
+  async removePlayersState(playerIds: string[]): Promise<void> {
+    const removedPlayerIds = new Set(playerIds.map((id) => id.toString()));
+
+    for (const playerId of removedPlayerIds)
+      await this.removePlayerInvite(playerId, removedPlayerIds);
+
+    for (const playerId of removedPlayerIds)
+      await this.removePlayerMatch(playerId);
+  }
+
+  /**
+   * Deletes the match history from Mongo of all the matches the specified players participated in.
+   *
+   * @param playerIds _ids of the players whose match history should be deleted
+   * @returns true on success or ServiceErrors if the deletion failed.
+   */
+  async deleteMatchHistoryOfPlayers(
+    playerIds: string[],
+  ): Promise<IServiceReturn<true>> {
+    if (playerIds.length === 0) return [true, null];
+
+    try {
+      await this.matchHistoryModel.deleteMany({
+        'teams.participants.playerId': {
+          $in: playerIds.map((id) => id.toString()),
+        },
+      });
+      return [true, null];
+    } catch (error) {
+      return [null, convertMongooseToServiceErrors(error)];
+    }
+  }
+
+  /**
+   * Removes the player from their active room and removes the player invite Redis index.
+   *
+   * @param playerId _id of the player
+   * @param removedPlayerIds _ids of all players being removed
+   */
+  private async removePlayerInvite(
+    playerId: string,
+    removedPlayerIds: Set<string>,
+  ) {
+    const maxAttempts = 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const inviteId = await this.redisService.get(
+        this.playerInviteKey(playerId),
+      );
+      if (!inviteId) return;
+
+      const [invite] = await this.readInvite(inviteId);
+      const canLeave =
+        invite &&
+        invite.players.includes(playerId) &&
+        invite.status !== InviteStatus.MATCHED &&
+        invite.status !== InviteStatus.CANCELLED;
+
+      if (canLeave) {
+        const [, leaveErrors] = await this.leaveRoom(playerId);
+        // The room changed concurrently, try again with its latest state
+        if (leaveErrors) continue;
+      }
+
+      await this.removeInviteIfOnlyRemovedPlayers(inviteId, removedPlayerIds);
+      await this.redisService.delete(this.playerInviteKey(playerId));
+      return;
+    }
+
+    await this.removeInviteIfOnlyRemovedPlayers(
+      await this.redisService.get(this.playerInviteKey(playerId)),
+      removedPlayerIds,
+    );
+    await this.redisService.delete(this.playerInviteKey(playerId));
+  }
+
+  /**
+   * Removes the invite if all of its players are being removed.
+   *
+   * @param inviteId _id of the invite
+   * @param removedPlayerIds _ids of all players being removed
+   */
+  private async removeInviteIfOnlyRemovedPlayers(
+    inviteId: string | null,
+    removedPlayerIds: Set<string>,
+  ) {
+    if (!inviteId) return;
+
+    const [invite] = await this.readInvite(inviteId);
+    if (!invite) return;
+    if (!invite.players.every((id) => removedPlayerIds.has(id))) return;
+
+    await this.removeInviteFromQueue(invite);
+    await this.cancelOpponentTimeout(invite);
+    await this.redisService.delete(this.inviteKey(invite.id));
+  }
+
+  /**
+   * Removes the active or recently finished match of the player
+   * and the player match Redis indexes of all its players.
+   *
+   * @param playerId _id of the player
+   */
+  private async removePlayerMatch(playerId: string) {
+    const matchId = await this.redisService.get(this.playerMatchKey(playerId));
+
+    if (matchId) {
+      const [match] = await this.readMatch(matchId);
+      if (match) {
+        await this.redisService.delete(this.matchKey(match.id));
+        await Promise.all(
+          this.getRealPlayerIds(match).map((id) =>
+            this.redisService.deleteIfValue(this.playerMatchKey(id), match.id),
+          ),
+        );
+      }
+    }
+
+    await this.redisService.delete(this.playerMatchKey(playerId));
+  }
+
+  /**
    * Routes READY invites into their mode-specific next step.
    *
    * RANDOM tries to pair ready teams playing the same game type, CLAN searches
@@ -2021,6 +2149,10 @@ export class MatchmakingService {
     };
 
     return this.connection.transaction(async (session) => {
+      // Box session match history is removed together with the box session data
+      const boxId = await this.resolveMatchBoxId(match, session);
+      if (boxId) history.box_id = boxId;
+
       const historyResult = await this.matchHistoryModel.updateOne(
         { matchId: match.id },
         { $setOnInsert: history },
@@ -2071,6 +2203,42 @@ export class MatchmakingService {
 
       return { rewardsApplied: true, packageRaceBattleReward: null };
     });
+  }
+
+  /**
+   * Resolves the box session the match was played in (TESTING_SESSION only).
+   *
+   * @param match the finished match
+   * @param session the transaction session of the match finish
+   * @returns _id of the box if all real players of the match belong to the same box, otherwise null.
+   */
+  private async resolveMatchBoxId(
+    match: ActiveMatch,
+    session: ClientSession,
+  ): Promise<string | null> {
+    if (!isTestingSession()) return null;
+
+    const playerIds = Array.from(new Set(this.getRealPlayerIds(match)));
+    if (
+      playerIds.length === 0 ||
+      playerIds.some((id) => !Types.ObjectId.isValid(id))
+    )
+      return null;
+
+    const [players, errors] = await this.playerService.basicService.readMany<{
+      box_id?: unknown;
+    }>({
+      filter: { _id: { $in: playerIds } },
+      select: ['_id', 'box_id'],
+      session,
+    });
+    if (errors || players.length !== playerIds.length) return null;
+
+    const boxIds = new Set(players.map((player) => player.box_id?.toString()));
+    if (boxIds.size !== 1) return null;
+
+    const [boxId] = boxIds;
+    return boxId ?? null;
   }
 
   private toMatchHistory(

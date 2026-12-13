@@ -60,6 +60,7 @@ export class PackageRaceService {
         );
         return;
       }
+      if (race.status !== PackageRaceStatus.ACTIVE) return;
 
       this.notifier.scoreUpdated(race, {
         type: reward.taskType,
@@ -93,6 +94,7 @@ export class PackageRaceService {
         );
         return;
       }
+      if (race.status !== PackageRaceStatus.ACTIVE) return;
 
       this.notifier.battleScoreUpdated(race, {
         matchId: reward.matchId,
