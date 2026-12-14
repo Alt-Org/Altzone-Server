@@ -33,8 +33,8 @@ export const clanRules: RulesSetterAsync<Ability, Subjects> = async (
   // }
 
   if (action === Action.create) {
-    const playerToMakeClanAdmin = await connection
-      .model(ModelName.PLAYER)
+    const playerToMakeClanAdmin: any = await connection
+      .model<any>(ModelName.PLAYER)
       .findById(user.player_id);
 
     if (!playerToMakeClanAdmin)

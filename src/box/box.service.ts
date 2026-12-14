@@ -3,7 +3,7 @@ import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import mongoose, {
   ClientSession,
   Connection,
-  FilterQuery,
+  QueryFilter,
   Model,
 } from 'mongoose';
 import { Box, BoxDocument, publicReferences } from './schemas/box.schema';
@@ -428,7 +428,7 @@ export class BoxService {
       /**
        * additional filter for removing operation, which will be combined with box_id
        */
-      filter?: FilterQuery<T>;
+      filter?: QueryFilter<T>;
       /**
        * amount of documents to remove at a time
        * @default 50

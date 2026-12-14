@@ -291,7 +291,7 @@ export default class SessionStarterService {
         { session },
       );
       await this.itemModel.updateMany(
-        { stock_id: stock._id },
+        { stock_id: stock._id.toString() },
         { box_id },
         { session },
       );

@@ -15,7 +15,7 @@ export default class UniqueFieldGenerator {
    * @returns an array, where each value is a unique in DB.
    */
   public async generateUniqueFieldValue(
-    model: Model<any>,
+    model: Model<any, any, any, any, any, any, any>,
     field: string,
     value: string,
   ): Promise<string> {
@@ -54,7 +54,7 @@ export default class UniqueFieldGenerator {
    * @returns an record containing values which were found in DB.
    */
   private async getExistingUniqueValue(
-    model: Model<any>,
+    model: Model<any, any, any, any, any, any, any>,
     field: string,
     value: string,
   ): Promise<Record<string, number>> {

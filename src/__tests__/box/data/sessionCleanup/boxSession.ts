@@ -82,9 +82,9 @@ export async function createBoxPlayer(box_id: string, _id?: string) {
       .build(),
     ...(_id ? { _id: new ObjectId(_id) } : {}),
     box_id,
-  });
+  } as any);
 
-  return player._id.toString();
+  return player!._id.toString();
 }
 
 /**

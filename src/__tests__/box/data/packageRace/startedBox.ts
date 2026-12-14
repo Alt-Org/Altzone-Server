@@ -69,8 +69,8 @@ export async function createStartedBox(
         .setTargetPoints(team.targetPoints)
         .build(),
       box_id: box_id.toString(),
-    });
-    clanIds.push(new ObjectId(clan._id.toString()));
+    } as any);
+    clanIds.push(new ObjectId(clan!._id.toString()));
   }
 
   await boxModel.create({

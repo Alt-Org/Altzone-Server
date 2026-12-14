@@ -376,7 +376,7 @@ describe('BoxService.deleteBox() test suite', () => {
    * @returns created objects _ids and objects themselves
    */
   async function createBoxInstances(
-    model: Model<any>,
+    model: Model<any, any, any, any, any, any, any>,
     instances: any[],
     box_id?: ObjectId | string,
   ): Promise<[string[], any[]]> {
@@ -402,7 +402,7 @@ describe('BoxService.deleteBox() test suite', () => {
    * @returns amount of instances
    */
   async function getInstancesAmount(
-    model: Model<any>,
+    model: Model<any, any, any, any, any, any, any>,
     _ids: (string | ObjectId)[],
   ) {
     const instancesInDB = await model.find({

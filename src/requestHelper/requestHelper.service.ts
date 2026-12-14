@@ -24,7 +24,10 @@ export class RequestHelperService {
     if (!isValid_id) {
       return null;
     }
-    const resp = await this.connection.model(modelName).findById(_id).lean();
+    const resp = await this.connection
+      .model<Record<string, unknown>>(modelName)
+      .findById(_id)
+      .lean();
     return this.convertRespToInstance(resp, classConstructor);
   };
 
@@ -98,13 +101,13 @@ export class RequestHelperService {
   ): Promise<boolean> => {
     if (counterChange === 0) return true;
 
-    const model = this.connection.model(modelName);
+    const model = this.connection.model<Record<string, unknown>>(modelName);
 
     const docToUpdate = await model.findOne(filter);
     if (!docToUpdate) return false;
 
-    const currentCount = docToUpdate[counterField];
-    if (currentCount == null) return false;
+    const currentCount: unknown = docToUpdate.get(counterField);
+    if (typeof currentCount !== 'number') return false;
 
     const newCount = currentCount + counterChange;
     if (newCount < 0) return false;

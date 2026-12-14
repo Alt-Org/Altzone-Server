@@ -49,8 +49,8 @@ export class SoulHomeService {
 
     if (createErrors) return [null, createErrors];
 
-    const clan = await this.connection
-      .model(ModelName.CLAN)
+    const clan: any = await this.connection
+      .model<any>(ModelName.CLAN)
       .findById(soulHome.clan_id);
 
     if (!clan) return [created, null];

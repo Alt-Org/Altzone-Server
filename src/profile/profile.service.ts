@@ -152,7 +152,7 @@ export class ProfileService
             [warningField]: { $exists: false },
           },
           { $set: { [warningField]: now } },
-          { new: false },
+          { returnDocument: 'before' },
         );
         if (sentAt) {
           NotificationSender.buildNotification()
