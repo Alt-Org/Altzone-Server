@@ -38,9 +38,7 @@ export const joinRules: RulesSetterAsync<Ability, Subjects> = async (
   //If someone is making request to remove a player from the clan
   if (action === Action.create && subjectInstance instanceof RemovePlayerDTO) {
     const clan_id = await getClan_id(user, requestHelperService, connection);
-    const clan = await connection
-      .model<Clan>(ModelName.CLAN)
-      .findById(clan_id);
+    const clan = await connection.model<Clan>(ModelName.CLAN).findById(clan_id);
     const isAdmin = isClanAdmin(clan, user.player_id);
 
     if (isAdmin) {
