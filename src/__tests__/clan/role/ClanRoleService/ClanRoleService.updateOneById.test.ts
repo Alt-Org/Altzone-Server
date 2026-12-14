@@ -379,7 +379,7 @@ describe('ClanRoleService.updateOneById() test suite', () => {
       {
         $push: { roles: { $each: roles } },
       },
-      { new: true },
+      { returnDocument: 'after' },
     );
 
     const roleNames = roles.map((role) => role.name);

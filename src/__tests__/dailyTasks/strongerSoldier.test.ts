@@ -71,7 +71,10 @@ describe('UPGRADE_A_DEFENCE_SOLDIER daily task', () => {
         isRewarded: { $ne: true },
       },
       expect.any(Array),
-      expect.objectContaining({ new: true }),
+      expect.objectContaining({
+        returnDocument: 'after',
+        updatePipeline: true,
+      }),
     );
   });
 
@@ -97,7 +100,10 @@ describe('UPGRADE_A_DEFENCE_SOLDIER daily task', () => {
     expect(model.findOneAndUpdate).toHaveBeenCalledWith(
       expect.objectContaining({ amountLeft: 1 }),
       expect.any(Array),
-      expect.objectContaining({ new: true }),
+      expect.objectContaining({
+        returnDocument: 'after',
+        updatePipeline: true,
+      }),
     );
     expect(model.findOneAndDelete).toHaveBeenCalledWith(
       expect.objectContaining({ _id: 'task-1', isRewarded: true }),
@@ -143,7 +149,11 @@ describe('UPGRADE_A_DEFENCE_SOLDIER daily task', () => {
     expect(model.findOneAndUpdate).toHaveBeenCalledWith(
       expect.objectContaining({ amountLeft: expectedAmountLeft }),
       expect.any(Array),
-      expect.objectContaining({ new: true, session }),
+      expect.objectContaining({
+        returnDocument: 'after',
+        updatePipeline: true,
+        session,
+      }),
     );
     expect(progressService.handleProgress).not.toHaveBeenCalled();
   });

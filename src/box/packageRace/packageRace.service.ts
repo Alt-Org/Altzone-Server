@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { OnEvent } from '@nestjs/event-emitter';
-import { FilterQuery, Model } from 'mongoose';
+import { QueryFilter, Model } from 'mongoose';
 import { ObjectId } from 'mongodb';
 import { Box } from '../schemas/box.schema';
 import { Clan } from '../../clan/clan.schema';
@@ -341,7 +341,7 @@ export class PackageRaceService {
     };
 
     // Only an active race may be ended
-    const activeRaceFilter: FilterQuery<Box> = {
+    const activeRaceFilter: QueryFilter<Box> = {
       _id: box._id,
       'packageRace.status': PackageRaceStatus.ACTIVE,
     };
@@ -526,9 +526,9 @@ export class PackageRaceService {
 
     const [clans, clanErrors] = await this.clanService.readAll({
       filter: {
-        _id: { $in: teams.map((team) => team.team_id) },
+        _id: { $in: teams.map((team) => team.team_id.toString()) },
         box_id: box._id.toString(),
-      } as FilterQuery<Clan>,
+      } as QueryFilter<Clan>,
       select: ['_id', 'name', 'points', 'battlePoints'],
     });
     if (clanErrors) {

@@ -124,7 +124,7 @@ export default class UIDailyTasksService {
                   },
                 },
               ],
-              { new: true, session },
+              { returnDocument: 'after', session, updatePipeline: true },
             )
             .exec();
 

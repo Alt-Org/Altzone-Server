@@ -3,5 +3,13 @@
   "compilerOptions": {
     "types": ["jest", "./src/__tests__/test_utils/jest.matchers.d.ts", "node", "multer"],
     "incremental": true
-  }
+  },
+  "exclude": [
+    "node_modules",
+    "dist",
+    "test",
+    "**/*.test.ts",
+    "**/*.spec.ts",
+    "**/__tests__/**"
+  ]
 }

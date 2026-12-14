@@ -102,7 +102,7 @@ export class TesterAccountService {
     const clanWithLeastPlayers = await this.clanModel
       .findOneAndUpdate(
         {
-          _id: { $in: clan_ids },
+          _id: { $in: clan_ids.map((id) => id.toString()) },
           $or: [
             { boxMemberLimit: { $exists: false } },
             { boxMemberLimit: null },
@@ -112,7 +112,7 @@ export class TesterAccountService {
         { $inc: { playerCount: 1 } },
         {
           sort: { playerCount: 1, boxMemberLimit: -1, _id: 1 },
-          new: true,
+          returnDocument: 'after',
         },
       )
       .exec();
@@ -135,7 +135,7 @@ export class TesterAccountService {
     });
 
     await this.playerModel.updateOne(
-      { _id: player_id },
+      { _id: player_id.toString() },
       {
         clan_id: clanWithLeastPlayers._id,
         clanRole_id: leaderRole._id,
@@ -313,7 +313,9 @@ export class TesterAccountService {
         ],
       ];
 
-    const clans = await this.clanModel.find({ _id: { $in: clan_ids } });
+    const clans = await this.clanModel.find({
+      _id: { $in: clan_ids.map((id) => id.toString()) },
+    });
     if (clans.length !== clan_ids.length)
       return [
         null,
