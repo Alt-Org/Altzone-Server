@@ -1,4 +1,4 @@
-FROM node:26.12.1-alpine3.23 AS build
+FROM node:26.15.0-alpine3.25 AS build
 LABEL maintainer="Mikhail Deriabin"
 
 WORKDIR /app
@@ -9,7 +9,7 @@ COPY src ./src
 RUN npm ci
 RUN npm run build
 
-FROM node:26.12.1-alpine3.23 AS prepare
+FROM node:26.15.0-alpine3.25 AS prepare
 
 #RUN mkdir /app && chown -R node:node /app
 WORKDIR /app
