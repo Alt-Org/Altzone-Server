@@ -16,6 +16,7 @@ import {
   TReadByIdOptions,
 } from '../../common/service/basicService/IService';
 import { Environment } from '../../common/enum/environment.enum';
+import { Clan } from '../../clan/clan.schema';
 
 @Injectable()
 export class SoulHomeService {
@@ -49,8 +50,8 @@ export class SoulHomeService {
 
     if (createErrors) return [null, createErrors];
 
-    const clan: any = await this.connection
-      .model<any>(ModelName.CLAN)
+    const clan = await this.connection
+      .model<Clan>(ModelName.CLAN)
       .findById(soulHome.clan_id);
 
     if (!clan) return [created, null];

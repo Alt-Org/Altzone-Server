@@ -11,6 +11,7 @@ import { ModelName } from '../../common/enum/modelName.enum';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { isClanAdmin } from '../util/isClanAdmin';
 import { ClanDto } from '../../clan/dto/clan.dto';
+import { Player } from '../../player/schemas/player.schema';
 
 type Subjects = InferSubjects<any>;
 type Ability = MongoAbility<[AllowedAction | Action.manage, Subjects | 'all']>;
@@ -33,8 +34,8 @@ export const clanRules: RulesSetterAsync<Ability, Subjects> = async (
   // }
 
   if (action === Action.create) {
-    const playerToMakeClanAdmin: any = await connection
-      .model<any>(ModelName.PLAYER)
+    const playerToMakeClanAdmin = await connection
+      .model<Player>(ModelName.PLAYER)
       .findById(user.player_id);
 
     if (!playerToMakeClanAdmin)

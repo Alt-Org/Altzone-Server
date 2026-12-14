@@ -13,6 +13,7 @@ import { getClan_id } from '../util/getClan_id';
 import { isClanAdmin } from '../util/isClanAdmin';
 import { PlayerLeaveClanDto } from '../../clan/join/dto/playerLeave.dto';
 import { RemovePlayerDTO } from '../../clan/join/dto/removePlayer.dto';
+import { Clan } from '../../clan/clan.schema';
 
 type Subjects = InferSubjects<any>;
 type Ability = MongoAbility<[AllowedAction | Action.manage, Subjects | 'all']>;
@@ -37,8 +38,8 @@ export const joinRules: RulesSetterAsync<Ability, Subjects> = async (
   //If someone is making request to remove a player from the clan
   if (action === Action.create && subjectInstance instanceof RemovePlayerDTO) {
     const clan_id = await getClan_id(user, requestHelperService, connection);
-    const clan: ClanDto = await connection
-      .model<any>(ModelName.CLAN)
+    const clan = await connection
+      .model<Clan>(ModelName.CLAN)
       .findById(clan_id);
     const isAdmin = isClanAdmin(clan, user.player_id);
 
