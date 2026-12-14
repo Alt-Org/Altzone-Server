@@ -116,7 +116,9 @@ export default class ClanCommonModule {
                   .fn()
                   .mockImplementation(async (id, update) => {
                     const result = await votingModel
-                      .findByIdAndUpdate(id, update, { new: true })
+                      .findByIdAndUpdate(id, update, {
+                        returnDocument: 'after',
+                      })
                       .lean();
                     return [result, null];
                   }),

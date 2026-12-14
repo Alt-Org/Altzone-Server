@@ -99,19 +99,16 @@ export class Game {
 export const GameSchema = SchemaFactory.createForClass(Game);
 
 // Making sure players can't be on both teams at the same time
-GameSchema.pre('validate', function (next) {
+GameSchema.pre('validate', function () {
   const t1 = (this.team1 || []).map((id) => id.toString());
   const t2 = (this.team2 || []).map((id) => id.toString());
 
   const intersection = t1.filter((id) => t2.includes(id));
   if (intersection.length > 0) {
-    return next(
-      new Error(
-        `Player ${intersection[0]} cannot be on both teams at the same time`,
-      ),
+    throw new Error(
+      `Player ${intersection[0]} cannot be on both teams at the same time`,
     );
   }
-  next();
 });
 
 GameSchema.set('collection', ModelName.GAME);

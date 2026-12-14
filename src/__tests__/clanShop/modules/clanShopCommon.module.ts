@@ -111,7 +111,7 @@ export default class ClanShopCommonModule {
                 .mockImplementation(async (id, update, options) => {
                   const result = await clanModel
                     .findByIdAndUpdate(id, update, {
-                      new: true,
+                      returnDocument: 'after',
                       session: options?.session,
                     })
                     .lean();
@@ -137,7 +137,7 @@ export default class ClanShopCommonModule {
                   .mockImplementation(async (id, update, options) => {
                     const result = await clanModel
                       .findByIdAndUpdate(id, update, {
-                        new: true,
+                        returnDocument: 'after',
                         session: options?.session,
                       })
                       .lean();
@@ -215,7 +215,7 @@ export default class ClanShopCommonModule {
                   .mockImplementation(async (id, update, options) => {
                     const result = await votingModel
                       .findByIdAndUpdate(id, update, {
-                        new: true,
+                        returnDocument: 'after',
                         session: options?.session,
                       })
                       .lean();

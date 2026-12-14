@@ -6,6 +6,7 @@ import {
   Model,
   MongooseBulkWriteOptions,
   UpdateQuery,
+  UpdateWithAggregationPipeline,
 } from 'mongoose';
 import {
   IService,
@@ -28,6 +29,10 @@ import ServiceError from './ServiceError';
 import { SEReason } from './SEReason';
 import { hasUnsafeMongoUpdateKey } from '../../function/validateMongoUpdate';
 
+type TModelCreateInput<TModel extends object> = Parameters<
+  Model<TModel>['create']
+>[0];
+
 /**
  * Provides all basic operations with DB.
  *
@@ -44,7 +49,7 @@ export default class BasicService<TModel extends object = any>
    *
    * @param model DB model class to query. Can also be injected with @InjectModel() by mongoose
    */
-  constructor(model: Model<any>) {
+  constructor(model: Model<any, any, any, any, any, any, any>) {
     this.model = model as Model<TModel>;
   }
 
@@ -56,7 +61,10 @@ export default class BasicService<TModel extends object = any>
     options?: TIServiceCreateOneOptions,
   ): Promise<IServiceReturn<TOutput>> {
     try {
-      const data = await this.model.create([input], options);
+      const data = await this.model.create(
+        [input as unknown as TModelCreateInput<TModel>],
+        options,
+      );
       return [data[0] as TOutput, null];
     } catch (error) {
       const errors = convertMongooseToServiceErrors(error);
@@ -75,7 +83,10 @@ export default class BasicService<TModel extends object = any>
       const createOptions = options?.session
         ? { ...options, ordered: true }
         : options;
-      const data = await this.model.create(input, createOptions);
+      const data = await this.model.create(
+        input as unknown as Array<TModelCreateInput<TModel>>,
+        createOptions,
+      );
       return [data as TOutput[], null];
     } catch (error) {
       const errors = convertMongooseToServiceErrors(error);
@@ -195,7 +206,11 @@ export default class BasicService<TModel extends object = any>
           ],
         ];
       }
-      const resp = await this.model.updateOne({ _id }, input, options);
+      const resp = await this.model.updateOne(
+        { _id },
+        input,
+        Array.isArray(input) ? { ...options, updatePipeline: true } : options,
+      );
       if (resp.matchedCount === 0)
         return [
           null,
@@ -222,6 +237,10 @@ export default class BasicService<TModel extends object = any>
     options: TIServiceUpdateOneOptions,
   ): Promise<IServiceReturn<boolean>> {
     try {
+      // Mongoose 9 treats nullish updates differently from Mongoose 8 and can
+      // report a successful match for them. Keep the service's no-op contract.
+      if (input == null) return [false, null];
+
       if (hasUnsafeMongoUpdateKey(input)) {
         return [
           null,
@@ -237,7 +256,10 @@ export default class BasicService<TModel extends object = any>
       const { filter, session } = options ? options : { filter: undefined };
       const filterToApply = Array.isArray(filter) ? { $or: filter } : filter;
 
-      const mongooseOptions = session ? { session } : undefined;
+      const mongooseOptions = {
+        ...(session ? { session } : {}),
+        ...(Array.isArray(input) ? { updatePipeline: true } : {}),
+      };
 
       const resp = await this.model.updateOne(
         filterToApply,
@@ -283,7 +305,10 @@ export default class BasicService<TModel extends object = any>
       const { filter, session } = options ? options : { filter: undefined };
       const filterToApply = Array.isArray(filter) ? { $or: filter } : filter;
 
-      const mongooseOptions = session ? { session } : undefined;
+      const mongooseOptions = {
+        ...(session ? { session } : {}),
+        ...(Array.isArray(input) ? { updatePipeline: true } : {}),
+      };
       const resp = await this.model.updateMany(
         filterToApply,
         input,
@@ -310,7 +335,7 @@ export default class BasicService<TModel extends object = any>
 
   async findByIdAndUpdate<TOutput extends object = HydratedDocument<TModel>>(
     _id: string,
-    input: UpdateQuery<TModel>,
+    input: UpdateQuery<TModel> | UpdateWithAggregationPipeline,
     options?: TIServiceUpdateByIdOptions,
   ): Promise<IServiceReturn<TOutput>> {
     try {
@@ -329,6 +354,7 @@ export default class BasicService<TModel extends object = any>
       const resp = await this.model.findByIdAndUpdate(_id, input, {
         returnDocument: 'after',
         ...options,
+        ...(Array.isArray(input) ? { updatePipeline: true } : {}),
       });
 
       if (!resp)
@@ -376,7 +402,8 @@ export default class BasicService<TModel extends object = any>
       const mongooseOptions = {
         session,
         sort,
-        new: true,
+        returnDocument: 'after' as const,
+        ...(Array.isArray(input) ? { updatePipeline: true } : {}),
       };
 
       const resp = await this.model.findOneAndUpdate(

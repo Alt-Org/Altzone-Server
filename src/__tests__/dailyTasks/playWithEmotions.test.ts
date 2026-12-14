@@ -84,7 +84,10 @@ describe('SPECTRUM_OF_EMOTIONS daily task', () => {
         isRewarded: { $ne: true },
       }),
       expect.any(Array),
-      expect.objectContaining({ new: true }),
+      expect.objectContaining({
+        returnDocument: 'after',
+        updatePipeline: true,
+      }),
     );
   });
 

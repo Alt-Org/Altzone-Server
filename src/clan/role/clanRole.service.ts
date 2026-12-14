@@ -128,8 +128,8 @@ export default class ClanRoleService {
 
     await this.clanModel.updateOne(
       {
-        _id: clan_id,
-        'roles._id': roleToUpdate._id,
+        _id: clan_id.toString(),
+        'roles._id': roleToUpdate._id.toString(),
       },
       {
         $set: Object.fromEntries(
@@ -283,7 +283,7 @@ export default class ClanRoleService {
     if (!isValidDefault) return [isValidDefault, errorDefault];
 
     await this.clanModel.updateOne(
-      { _id: clan_id },
+      { _id: clan_id.toString() },
       { $pull: { roles: { _id: role_id } } },
     );
     return [true, null];

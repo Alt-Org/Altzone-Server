@@ -9,7 +9,7 @@ type CounterSettings = {
   /**
    * where the field is located
    */
-  model: Model<any>;
+  model: Model<any, any, any, any, any, any, any>;
   /**
    * counter field name
    */
@@ -75,7 +75,7 @@ export default class Counter implements ICounter {
     return changeCounterValue(this.model, { _id }, this.counterField, 1);
   }
 
-  private readonly model: Model<any>;
+  private readonly model: Model<any, any, any, any, any, any, any>;
   private readonly counterField: string;
 }
 
@@ -92,7 +92,7 @@ export default class Counter implements ICounter {
  * _false_ if the change did not succeed
  */
 async function changeCounterValue(
-  model: Model<any>,
+  model: Model<any, any, any, any, any, any, any>,
   filter: object,
   counterField: string,
   counterChange: number,
