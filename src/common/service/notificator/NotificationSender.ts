@@ -47,7 +47,7 @@ export default class NotificationSender {
     this.connector.publish(
       `/${group}/${group_id}/${resource}/${resource_id}/${status}`,
       payloadStringified,
-    );
+    ).catch(() => {});
   }
 }
 

@@ -31,7 +31,7 @@ describe('JoinService.leaveClan() test suite', () => {
   const soulHome = soulHomeCreateBuilder.build();
 
   beforeEach(async () => {
-    publishMock = jest.fn();
+    publishMock = jest.fn().mockResolvedValue(undefined);
     (MQTTConnector.getInstance as jest.Mock).mockReturnValue({
       publish: publishMock,
     });
