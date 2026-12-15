@@ -3,7 +3,7 @@ import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import mongoose, {
   ClientSession,
   Connection,
-  FilterQuery,
+  QueryFilter,
   Model,
 } from 'mongoose';
 import { Box, BoxDocument, publicReferences } from './schemas/box.schema';
@@ -251,9 +251,13 @@ export class BoxService {
   }
 
   /**
-   * Resets testing session.
+   * Removes the MongoDB data of the testing session and returns the box to the PREPARING stage.
    *
    * That means removing all the data associated with the box created after the stage 2.
+   * The box, group admin, admin player and profile and the testers' feedback are kept.
+   *
+   * Notice that this method removes only the MongoDB data. Use BoxSessionCleanupService
+   * to reset the whole session, including Redis and external analytics storage.
    *
    * @param box_id _id of the box, which data should be reset
    *
@@ -336,7 +340,11 @@ export class BoxService {
   }
 
   /**
-   * Deletes the box and group admin and all the associated data.
+   * Deletes the box and group admin and all the associated MongoDB data.
+   * The testers' feedback is kept.
+   *
+   * Notice that this method removes only the MongoDB data. Use BoxSessionCleanupService
+   * to delete the whole session including Redis and external analytics storage.
    *
    * @param boxId - The ID of the box to delete.
    * @returns void promise.
@@ -420,7 +428,7 @@ export class BoxService {
       /**
        * additional filter for removing operation, which will be combined with box_id
        */
-      filter?: FilterQuery<T>;
+      filter?: QueryFilter<T>;
       /**
        * amount of documents to remove at a time
        * @default 50

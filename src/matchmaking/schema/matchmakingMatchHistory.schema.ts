@@ -193,6 +193,9 @@ export class MatchmakingMatchHistory {
   @Prop({ type: String, enum: MatchmakingRewardStatus, required: true })
   rewardStatus: MatchmakingRewardStatus;
 
+  @Prop({ type: String, default: null })
+  box_id?: string | null;
+
   createdAt: Date;
 }
 

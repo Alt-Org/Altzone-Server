@@ -4250,3 +4250,221 @@ describe('MatchmakingService flow', () => {
     expect(storedMatch.status).toBe(MatchStatus.ACTIVE);
   });
 });
+
+describe('MatchmakingService box session cleanup', () => {
+  const gameType = 1;
+
+  const createClanRoom = async (service: MatchmakingService) => {
+    const [room] = await service.createInvite('player-1', {
+      matchType: MatchType.CLAN,
+      gameType,
+      teamSize: 2,
+      allowBots: false,
+    });
+    await service.joinInvite(room.id, 'player-2', {} as any);
+    return room;
+  };
+
+  describe('removePlayersState()', () => {
+    it('removes a queued room when all its players are removed', async () => {
+      const { redis, service } = createService({
+        'player-1': 'clan-1',
+        'player-2': 'clan-1',
+      });
+      const room = await createClanRoom(service);
+      await service.startRoom(room.id, 'player-1');
+
+      await service.removePlayersState(['player-1', 'player-2']);
+
+      expect(await redis.get(`matchmaking:invite:${room.id}`)).toBeNull();
+      expect(await redis.get('matchmaking:player-invite:player-1')).toBeNull();
+      expect(await redis.get('matchmaking:player-invite:player-2')).toBeNull();
+      expect(
+        redis.lists.get(`matchmaking:queue:CLAN:${gameType}`) ?? [],
+      ).not.toContain(room.id);
+    });
+
+    it('keeps the room of the remaining players', async () => {
+      const { redis, service } = createService({
+        'player-1': 'clan-1',
+        'player-2': 'clan-1',
+      });
+      const room = await createClanRoom(service);
+
+      await service.removePlayersState(['player-2']);
+
+      const storedRoom = JSON.parse(
+        await redis.get(`matchmaking:invite:${room.id}`),
+      );
+      expect(storedRoom.players).toEqual(['player-1']);
+      expect(await redis.get('matchmaking:player-invite:player-2')).toBeNull();
+      expect(await redis.get('matchmaking:player-invite:player-1')).toBe(
+        room.id,
+      );
+    });
+
+    it('removes the active match and the match indexes of all its players', async () => {
+      const { redis, service } = createService();
+      const match = createActiveBattleStartMatch({ id: 'match-cleanup' });
+      await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+      await redis.set('matchmaking:match-player:player-1', match.id);
+      await redis.set('matchmaking:match-player:player-2', match.id);
+
+      await service.removePlayersState(['player-1']);
+
+      expect(await redis.get(`matchmaking:match:${match.id}`)).toBeNull();
+      expect(await redis.get('matchmaking:match-player:player-1')).toBeNull();
+      expect(await redis.get('matchmaking:match-player:player-2')).toBeNull();
+    });
+
+    it('does not remove the newer match of another player', async () => {
+      const { redis, service } = createService();
+      const match = createActiveBattleStartMatch({ id: 'match-cleanup' });
+      await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+      await redis.set('matchmaking:match-player:player-1', match.id);
+      await redis.set('matchmaking:match-player:player-2', 'other-match');
+
+      await service.removePlayersState(['player-1']);
+
+      expect(await redis.get('matchmaking:match-player:player-2')).toBe(
+        'other-match',
+      );
+    });
+
+    it('makes the removed match impossible to finish', async () => {
+      const { redis, service } = createService();
+      const match = createActiveBattleStartMatch({ id: 'match-cleanup' });
+      await redis.set(`matchmaking:match:${match.id}`, JSON.stringify(match));
+      await redis.set('matchmaking:match-player:player-1', match.id);
+
+      await service.removePlayersState(['player-1']);
+      const [finishedMatch, errors] = await service.finishMatch(
+        match.id,
+        'player-1',
+        { winningSide: TeamSide.A },
+      );
+
+      expect(finishedMatch).toBeNull();
+      expect(errors).toContainSE_NOT_FOUND();
+    });
+
+    it('can be run again when there is no state left', async () => {
+      const { service } = createService();
+
+      await expect(
+        service.removePlayersState(['player-1']),
+      ).resolves.toBeUndefined();
+      await expect(
+        service.removePlayersState(['player-1']),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('deleteMatchHistoryOfPlayers()', () => {
+    it('deletes the history of all matches of the players', async () => {
+      const { matchHistoryModel, service } = createService();
+      const deleteMany = jest.fn(async () => ({ deletedCount: 2 }));
+      (matchHistoryModel as any).deleteMany = deleteMany;
+
+      const [isDeleted, errors] = await service.deleteMatchHistoryOfPlayers([
+        'player-1',
+        'player-2',
+      ]);
+
+      expect(errors).toBeNull();
+      expect(isDeleted).toBe(true);
+      expect(deleteMany).toHaveBeenCalledWith({
+        'teams.participants.playerId': { $in: ['player-1', 'player-2'] },
+      });
+    });
+
+    it('does not query DB when there are no players', async () => {
+      const { matchHistoryModel, service } = createService();
+      const deleteMany = jest.fn();
+      (matchHistoryModel as any).deleteMany = deleteMany;
+
+      const [isDeleted] = await service.deleteMatchHistoryOfPlayers([]);
+
+      expect(isDeleted).toBe(true);
+      expect(deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('returns ServiceErrors if the deletion fails', async () => {
+      const { matchHistoryModel, service } = createService();
+      (matchHistoryModel as any).deleteMany = jest.fn(async () => {
+        throw new Error('DB is down');
+      });
+
+      const [isDeleted, errors] = await service.deleteMatchHistoryOfPlayers([
+        'player-1',
+      ]);
+
+      expect(isDeleted).toBeNull();
+      expect(errors.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('match history box_id in TESTING_SESSION', () => {
+    const player1 = '6b180a9047cb13e3ba919a01';
+    const player2 = '6b180a9047cb13e3ba919a02';
+
+    let originalEnvironment: string;
+    beforeEach(() => {
+      originalEnvironment = envVars.ENVIRONMENT;
+      envVars.ENVIRONMENT = ServerEnvironment.TESTING_SESSION;
+    });
+    afterEach(() => {
+      envVars.ENVIRONMENT = originalEnvironment;
+    });
+
+    const finishBoxMatch = async (boxIds: [string, string]) => {
+      const deps = createService();
+      const match = createActiveBattleStartMatch({
+        id: 'match-box-history',
+        teams: [
+          {
+            side: TeamSide.A,
+            participants: [{ playerId: player1, isBot: false }],
+          },
+          {
+            side: TeamSide.B,
+            participants: [{ playerId: player2, isBot: false }],
+          },
+        ],
+      });
+      await deps.redis.set(
+        `matchmaking:match:${match.id}`,
+        JSON.stringify(match),
+      );
+      (
+        deps.playerService.basicService.readMany as jest.Mock
+      ).mockResolvedValueOnce([
+        [
+          { _id: player1, box_id: boxIds[0] },
+          { _id: player2, box_id: boxIds[1] },
+        ],
+        null,
+      ]);
+
+      await deps.service.finishMatch(match.id, player1, {
+        winningSide: TeamSide.A,
+      });
+
+      const updateCalls = deps.matchHistoryModel.updateOne.mock
+        .calls as unknown as [unknown, { $setOnInsert: { box_id?: string } }][];
+      return updateCalls[0][1].$setOnInsert;
+    };
+
+    it('stores the box of the players in the match history', async () => {
+      const history = await finishBoxMatch(['box-1', 'box-1']);
+
+      expect(history.box_id).toBe('box-1');
+    });
+
+    it('does not store a box if the players belong to different boxes', async () => {
+      const history = await finishBoxMatch(['box-1', 'box-2']);
+
+      expect(history.box_id).toBeUndefined();
+    });
+  });
+});

@@ -127,7 +127,7 @@ export default class FleaMarketCommonModule {
                 .fn()
                 .mockImplementation(async (id, update) => {
                   const result = await clanModel
-                    .findByIdAndUpdate(id, update, { new: true })
+                    .findByIdAndUpdate(id, update, { returnDocument: 'after' })
                     .lean({ virtuals: true })
                     .exec();
                   return [result, null];
@@ -136,7 +136,9 @@ export default class FleaMarketCommonModule {
                 .fn()
                 .mockImplementation(async (filter, update) => {
                   const result = await clanModel
-                    .findOneAndUpdate(filter, update, { new: true })
+                    .findOneAndUpdate(filter, update, {
+                      returnDocument: 'after',
+                    })
                     .lean({ virtuals: true })
                     .exec();
                   return [result, null];
@@ -155,7 +157,9 @@ export default class FleaMarketCommonModule {
                   .fn()
                   .mockImplementation(async (id, update) => {
                     const result = await clanModel
-                      .findByIdAndUpdate(id, update, { new: true })
+                      .findByIdAndUpdate(id, update, {
+                        returnDocument: 'after',
+                      })
                       .lean();
                     if (!result)
                       return [
@@ -231,7 +235,9 @@ export default class FleaMarketCommonModule {
                   .fn()
                   .mockImplementation(async (id, update) => {
                     const result = await votingModel
-                      .findByIdAndUpdate(id, update, { new: true })
+                      .findByIdAndUpdate(id, update, {
+                        returnDocument: 'after',
+                      })
                       .lean({ virtuals: true })
                       .exec();
                     return [result, null];

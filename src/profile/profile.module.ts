@@ -9,6 +9,7 @@ import { isProfileExists } from './decorator/validation/IsProfileExists.decorato
 import { PlayerModule } from '../player/player.module';
 import { PasswordGenerator } from '../common/function/passwordGenerator';
 import { AuthModule } from '../auth/auth.module';
+import { ProfileRetentionScheduler } from './profile-retention.scheduler';
 
 @Module({
   imports: [
@@ -20,7 +21,12 @@ import { AuthModule } from '../auth/auth.module';
     forwardRef(() => AuthModule),
   ],
   controllers: [ProfileController],
-  providers: [ProfileService, isProfileExists, PasswordGenerator],
+  providers: [
+    ProfileService,
+    ProfileRetentionScheduler,
+    isProfileExists,
+    PasswordGenerator,
+  ],
   exports: [ProfileService],
 })
 export class ProfileModule {}
