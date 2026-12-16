@@ -45,13 +45,15 @@ describe('NotificationSender.buildNotification() test suite', () => {
   });
 
   it('Should handle MQTT publishing failures', () => {
-    mockConnector.publish.mockRejectedValue(new Error('MQTT publishing failed'));
+    mockConnector.publish.mockRejectedValue(
+      new Error('MQTT publishing failed'),
+    );
 
     expect(() => {
       NotificationSender.buildNotification()
-      .addGroup(group, groupId)
-      .addResource(resource, resourceId)
-      .send(status, payload);
+        .addGroup(group, groupId)
+        .addResource(resource, resourceId)
+        .send(status, payload);
     }).not.toThrow();
   });
 });

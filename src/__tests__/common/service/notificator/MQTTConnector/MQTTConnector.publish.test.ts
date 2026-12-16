@@ -12,7 +12,7 @@ const topicToPublish = 'my-topic';
 const payloadsToPublish = 'Some msg';
 
 const mockClient = {
-  publishAsync: jest.fn()
+  publishAsync: jest.fn(),
 };
 
 describe('MQTTConnector.publish() test suite', () => {
@@ -33,7 +33,7 @@ describe('MQTTConnector.publish() test suite', () => {
       payloadsToPublish,
     );
   });
-  
+
   it('Should throw an error when publishing fails', async () => {
     mockClient.publishAsync.mockRejectedValue(new Error('Publishing failed'));
 

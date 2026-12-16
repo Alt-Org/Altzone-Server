@@ -67,7 +67,7 @@ export default class MQTTConnector {
     } catch (error) {
       this.logger.error(
         `Failed to publish MQTT message to topic: ${topic}`,
-         error,
+        error,
       );
 
       throw error;
