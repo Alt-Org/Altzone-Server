@@ -29,7 +29,7 @@ describe('UPGRADE_A_DEFENCE_SOLDIER rewards and MQTT notifications', () => {
   };
 
   beforeEach(() => {
-    publish = jest.fn();
+    publish = jest.fn().mockResolvedValue(undefined);
     (MQTTConnector.getInstance as jest.Mock).mockReturnValue({ publish });
     playerRewarder = {
       rewardForPlayerTask: jest.fn().mockResolvedValue([true, null]),
