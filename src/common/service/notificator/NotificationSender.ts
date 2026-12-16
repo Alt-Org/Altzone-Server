@@ -44,10 +44,12 @@ export default class NotificationSender {
     payload: any,
   ) {
     const payloadStringified = JSON.stringify(payload);
-    this.connector.publish(
-      `/${group}/${group_id}/${resource}/${resource_id}/${status}`,
-      payloadStringified,
-    ).catch(() => {});
+    this.connector
+      .publish(
+        `/${group}/${group_id}/${resource}/${resource_id}/${status}`,
+        payloadStringified,
+      )
+      .catch(() => {});
   }
 }
 
