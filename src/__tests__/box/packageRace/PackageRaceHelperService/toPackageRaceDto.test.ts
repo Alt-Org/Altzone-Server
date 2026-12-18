@@ -1,6 +1,7 @@
 import { ObjectId } from 'mongodb';
 import { PackageRaceHelperService } from '../../../../box/packageRace/packageRaceHelper.service';
 import { PackageRaceStatus } from '../../../../box/packageRace/enum/packageRaceStatus.enum';
+import { PackageRaceEndReason } from '../../../../box/packageRace/enum/packageRaceEndReason.enum';
 import {
   PackageRace,
   PackageRaceTeamResult,
@@ -55,6 +56,10 @@ describe('PackageRaceHelperService.toPackageRaceDto() test suite', () => {
       startedAt,
       endsAt,
       endedAt: null,
+      endReason: null,
+      winnerTeamId: null,
+      isTie: false,
+      serverTime: expect.any(Date),
       teams: [
         {
           teamId: team1.team_id.toString(),
@@ -64,6 +69,7 @@ describe('PackageRaceHelperService.toPackageRaceDto() test suite', () => {
           taskPoints: 50,
           battlePoints: 100,
           totalPoints: 150,
+          progressPercent: 2,
         },
         {
           teamId: team2.team_id.toString(),
@@ -73,9 +79,29 @@ describe('PackageRaceHelperService.toPackageRaceDto() test suite', () => {
           taskPoints: 20,
           battlePoints: 5,
           totalPoints: 25,
+          progressPercent: 0,
         },
       ],
     });
+  });
+
+  it('Should set serverTime to the current time', () => {
+    const before = Date.now();
+
+    const dto = helperService.toPackageRaceDto(box_id, activeRace, []);
+
+    expect(dto.serverTime).toBeInstanceOf(Date);
+    expect(dto.serverTime.getTime()).toBeGreaterThanOrEqual(before);
+    expect(dto.serverTime.getTime()).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('Should calculate progressPercent of each team from its total and target points', () => {
+    const dto = helperService.toPackageRaceDto(box_id, activeRace, [
+      { ...team1, targetPoints: 1000, taskPoints: 200, battlePoints: 50 },
+      { ...team2, targetPoints: 1000, taskPoints: 900, battlePoints: 300 },
+    ]);
+
+    expect(dto.teams.map((t) => t.progressPercent)).toEqual([25, 100]);
   });
 
   it('Should keep the order of the given teams', () => {
@@ -135,6 +161,51 @@ describe('PackageRaceHelperService.toPackageRaceDto() test suite', () => {
     expect(dto.status).toBe(PackageRaceStatus.ENDED);
     expect(dto.endedAt).toEqual(endedAt);
     expect(dto.teams[0].totalPoints).toBe(150);
+  });
+
+  it('Should map the end reason and the winner of an ended race', () => {
+    const endedRace: PackageRace = {
+      status: PackageRaceStatus.ENDED,
+      startedAt,
+      endsAt,
+      endedAt,
+      endReason: PackageRaceEndReason.TARGET_REACHED,
+      winner_id: team1.team_id,
+      isTie: false,
+      teams: [team1, team2],
+    };
+
+    const dto = helperService.toPackageRaceDto(
+      box_id,
+      endedRace,
+      endedRace.teams,
+    );
+
+    expect(dto.endReason).toBe(PackageRaceEndReason.TARGET_REACHED);
+    expect(dto.winnerTeamId).toBe(team1.team_id.toString());
+    expect(dto.isTie).toBe(false);
+  });
+
+  it('Should map a tied race without a winner', () => {
+    const endedRace: PackageRace = {
+      status: PackageRaceStatus.ENDED,
+      startedAt,
+      endsAt,
+      endedAt,
+      endReason: PackageRaceEndReason.TIME_LIMIT_REACHED,
+      winner_id: null,
+      isTie: true,
+      teams: [team1, team2],
+    };
+
+    const dto = helperService.toPackageRaceDto(
+      box_id,
+      endedRace,
+      endedRace.teams,
+    );
+
+    expect(dto.winnerTeamId).toBeNull();
+    expect(dto.isTie).toBe(true);
   });
 
   it('Should set endedAt to null if it is undefined in the race', () => {

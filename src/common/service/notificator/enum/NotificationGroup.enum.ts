@@ -11,6 +11,10 @@ export enum NotificationGroup {
    */
   PLAYER = 'player',
   /**
+   * Notifications for everybody subscribed to a Box session
+   */
+  BOX = 'box',
+  /**
    * All users
    */
   SYSTEM = 'system',

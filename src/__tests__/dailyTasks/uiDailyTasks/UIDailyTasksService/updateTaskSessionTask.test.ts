@@ -71,7 +71,7 @@ describe('UIDailyTasksService.updateTask() session task test suite', () => {
   beforeEach(async () => {
     envVars.ENVIRONMENT = Environment.TESTING_SESSION;
     (MQTTConnector.getInstance as jest.Mock).mockReturnValue({
-      publish: jest.fn(),
+      publish: jest.fn().mockResolvedValue(undefined),
     });
 
     const module = await DailyTasksCommonModule.getModule();

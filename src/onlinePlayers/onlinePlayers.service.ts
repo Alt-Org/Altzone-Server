@@ -62,6 +62,20 @@ export class OnlinePlayersService {
   }
 
   /**
+   * Removes the specified players from the online players list.
+   * Used when the players are deleted for example when a box session is reset.
+   *
+   * @param playerIds _ids of the players to remove
+   */
+  async removePlayersOnline(playerIds: string[]): Promise<void> {
+    await Promise.all(
+      playerIds.map((playerId) =>
+        this.redisService.delete(`${this.ONLINE_PLAYERS_KEY}:${playerId}`),
+      ),
+    );
+  }
+
+  /**
    * Gets all the online players array.
    *
    * This method fetches all keys from the cache that match the pattern

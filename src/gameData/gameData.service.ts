@@ -710,7 +710,7 @@ export class GameDataService {
               isRewarded: { $ne: true },
             },
             { $set: { isRewarded: true } },
-            { new: true, session },
+            { returnDocument: 'after', session },
           )
           .select('+isRewarded')
           .exec();

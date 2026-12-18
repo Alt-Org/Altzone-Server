@@ -31,7 +31,7 @@ export const AddBasicService = () => {
       new (...args: any[]): {
         clearCollectionReferences: ClearCollectionReferences;
         refsInModel: ModelName[];
-        model: Model<any>;
+        model: Model<any, any, any, any, any, any, any>;
         modelName?: string;
         discriminators: Discriminator[];
         readAllPostHook?: PostReadAllHookFunction;

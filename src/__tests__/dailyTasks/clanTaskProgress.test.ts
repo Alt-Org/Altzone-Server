@@ -65,7 +65,11 @@ describe('DailyTasksService.updateClanTask', () => {
         isRewarded: { $ne: true },
       },
       expect.any(Array),
-      expect.objectContaining({ new: true, session: expect.anything() }),
+      expect.objectContaining({
+        returnDocument: 'after',
+        updatePipeline: true,
+        session: expect.anything(),
+      }),
     );
     expect(model.findOneAndDelete).toHaveBeenCalledWith(
       expect.objectContaining({

@@ -178,7 +178,7 @@ describe('AccountClaimerService.claimAccount() test suite', () => {
     await runClaimAccountAsync(20);
 
     const clansAfter = await clanModel.find({
-      _id: { $in: box.createdClan_ids },
+      _id: { $in: box.createdClan_ids.map((id) => id.toString()) },
     });
 
     const clansWithIncreasedPlayerCount = clansAfter.filter(

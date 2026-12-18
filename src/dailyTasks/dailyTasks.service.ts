@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
-import { ClientSession, Connection, FilterQuery, Model } from 'mongoose';
+import { ClientSession, Connection, QueryFilter, Model } from 'mongoose';
 import BasicService, {
   convertMongooseToServiceErrors,
 } from '../common/service/basicService/BasicService';
@@ -263,7 +263,7 @@ export class DailyTasksService {
     }
 
     const newValues = this.taskGenerator.createTaskRandomValues();
-    const filter: FilterQuery<DailyTask> = {
+    const filter: QueryFilter<DailyTask> = {
       _id: taskId,
       clan_id: clanId,
       isRewarded: true,
@@ -313,7 +313,7 @@ export class DailyTasksService {
     serverTaskName?: ServerTaskName,
     session?: ClientSession,
   ): Promise<IServiceReturn<DailyTaskProgressResult<DailyTaskDto>>> {
-    const filter: FilterQuery<DailyTask> = {
+    const filter: QueryFilter<DailyTask> = {
       player_id: playerId,
       amountLeft: { $gt: 0 },
       isRewarded: { $ne: true },
@@ -341,7 +341,7 @@ export class DailyTasksService {
               },
             },
           ],
-          { new: true, session },
+          { returnDocument: 'after', session, updatePipeline: true },
         )
         .exec();
     } catch (error) {
@@ -413,7 +413,7 @@ export class DailyTasksService {
             },
           },
         ],
-        { new: true, session },
+        { returnDocument: 'after', session, updatePipeline: true },
       )
       .exec();
 
@@ -500,7 +500,7 @@ export class DailyTasksService {
             },
           },
         ],
-        { new: true, session },
+        { returnDocument: 'after', session, updatePipeline: true },
       )
       .exec();
 
@@ -569,7 +569,7 @@ export class DailyTasksService {
             },
           },
         ],
-        { new: true, session },
+        { returnDocument: 'after', session, updatePipeline: true },
       )
       .exec();
 

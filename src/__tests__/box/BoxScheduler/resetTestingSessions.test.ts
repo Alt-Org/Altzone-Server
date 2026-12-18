@@ -30,6 +30,8 @@ import StockBuilder from '../../clanInventory/data/stock/StockBuilder';
 import ItemBuilder from '../../clanInventory/data/item/ItemBuilder';
 import ItemModule from '../../clanInventory/modules/item.module';
 import ProfileBuilder from '../../profile/data/profile/profileBuilder';
+import PackageRaceNotifier from '../../../box/packageRace/packageRace.notifier';
+import { PackageRaceStatus } from '../../../box/packageRace/enum/packageRaceStatus.enum';
 
 describe('BoxScheduler.resetTestingSessions() test suite', () => {
   process.env.ENVIRONMENT = Environment.TESTING_SESSION;
@@ -191,6 +193,41 @@ describe('BoxScheduler.resetTestingSessions() test suite', () => {
     await expectDataIsNotRemoved(adminModel, [admin._id.toString()]);
   });
 
+  it('Should publish the reset package race of the reset box', async () => {
+    const raceReset = jest
+      .spyOn(PackageRaceNotifier.prototype, 'raceReset')
+      .mockImplementation(() => undefined);
+    await boxModel.findByIdAndUpdate(box._id, {
+      $set: { sessionResetTime: new Date().getTime() - 10000 },
+    });
+
+    await boxScheduler.resetTestingSessions();
+
+    expect(raceReset).toHaveBeenCalledTimes(1);
+    expect(raceReset).toHaveBeenCalledWith(
+      expect.objectContaining({
+        boxId: box._id.toString(),
+        status: PackageRaceStatus.PREPARING,
+        teams: [],
+      }),
+    );
+    raceReset.mockRestore();
+  });
+
+  it('Should not publish a package race reset if the box is not reset', async () => {
+    const raceReset = jest
+      .spyOn(PackageRaceNotifier.prototype, 'raceReset')
+      .mockImplementation(() => undefined);
+    await boxModel.findByIdAndUpdate(box._id, {
+      $set: { sessionResetTime: new Date().getTime() + 10000 },
+    });
+
+    await boxScheduler.resetTestingSessions();
+
+    expect(raceReset).not.toHaveBeenCalled();
+    raceReset.mockRestore();
+  });
+
   it('Should not reset the box without expired reset time', async () => {
     const clan = clanBuilder.build();
     const [clan_ids] = await createBoxInstances(clanModel, [clan]);
@@ -241,7 +278,7 @@ describe('BoxScheduler.resetTestingSessions() test suite', () => {
    * @returns created objects _ids and objects themselves
    */
   async function createBoxInstances(
-    model: Model<any>,
+    model: Model<any, any, any, any, any, any, any>,
     instances: any[],
     box_id?: ObjectId | string,
   ): Promise<[string[], any[]]> {
@@ -267,7 +304,7 @@ describe('BoxScheduler.resetTestingSessions() test suite', () => {
    * @returns amount of instances
    */
   async function getInstancesAmount(
-    model: Model<any>,
+    model: Model<any, any, any, any, any, any, any>,
     _ids: (string | ObjectId)[],
   ) {
     const instancesInDB = await model.find({
