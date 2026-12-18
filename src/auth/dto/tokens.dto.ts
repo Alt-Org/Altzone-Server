@@ -1,5 +1,7 @@
 import { Expose } from 'class-transformer';
 import AddType from '../../common/base/decorator/AddType.decorator';
+import { Type } from 'class-transformer';
+import { AccountDeletionWarningDto } from '../../profile/dto/accountDeletionWarning.dto';
 
 @AddType('TokensDto')
 export class TokensDto {
@@ -34,4 +36,8 @@ export class TokensDto {
    */
   @Expose()
   refreshTokenExpires: number;
+
+  @Expose()
+  @Type(() => AccountDeletionWarningDto)
+  accountDeletionWarning?: AccountDeletionWarningDto;
 }

@@ -30,7 +30,7 @@ describe('JoinService.findClanForNewPlayer() test suite', () => {
   clan.environment = player.environment;
 
   beforeEach(async () => {
-    publishMock = jest.fn();
+    publishMock = jest.fn().mockResolvedValue(undefined);
     (MQTTConnector.getInstance as jest.Mock).mockReturnValue({
       publish: publishMock,
     });

@@ -454,7 +454,7 @@ export class LeaderboardService {
 
     const clanObjectId = new Types.ObjectId(clanId);
     const clanExists = await this.clanService.model.exists({
-      _id: clanObjectId,
+      _id: clanObjectId.toString(),
       environment: Environment.OPEN_DEMO,
     });
     if (!clanExists) return null;
@@ -752,7 +752,7 @@ export class LeaderboardService {
    */
   private async getLeaderboard(
     cacheKey: string,
-    model: mongoose.Model<any>,
+    model: mongoose.Model<any, any, any, any, any, any, any>,
     environment?: Environment,
     reqQuery?: IGetAllQuery,
   ): Promise<object[]> {
@@ -848,7 +848,10 @@ export class LeaderboardService {
    * @param data - The array of data to be processed.
    * @returns A promise that resolves to the processed data.
    */
-  private async processCacheData(model: Model<any>, data: any[]) {
+  private async processCacheData(
+    model: Model<any, any, any, any, any, any, any>,
+    data: any[],
+  ) {
     if (model === this.playerService.model) {
       return await this.addClanLogoData(data);
     }

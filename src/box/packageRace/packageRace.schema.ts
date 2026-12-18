@@ -1,6 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { ObjectId } from 'mongodb';
 import { PackageRaceStatus } from './enum/packageRaceStatus.enum';
+import { PackageRaceEndReason } from './enum/packageRaceEndReason.enum';
 
 @Schema({ _id: false })
 export class PackageRaceTeamResult {
@@ -57,6 +58,24 @@ export class PackageRace {
    */
   @Prop({ type: Date, default: null })
   endedAt?: Date | null;
+
+  /**
+   * Why the race was ended, null while the race is not ended
+   */
+  @Prop({ type: String, enum: PackageRaceEndReason, default: null })
+  endReason?: PackageRaceEndReason | null;
+
+  /**
+   * _id of the winner team, null while the race is not ended or if it ended in a tie
+   */
+  @Prop({ type: ObjectId, default: null })
+  winner_id?: ObjectId | null;
+
+  /**
+   * Whether the ended race is a tie (no winner)
+   */
+  @Prop({ type: Boolean, default: false })
+  isTie?: boolean;
 
   /**
    * Teams of the race (created when the session starts with a fixed member count and target points)

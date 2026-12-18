@@ -59,33 +59,31 @@ FriendshipSchema.index(
   { playerB: 1, status: 1 },
   { name: 'friendship_player_b_status' },
 );
-FriendshipSchema.pre('validate', function (next) {
+FriendshipSchema.pre('validate', function () {
   const a = this.playerA.toString();
   const b = this.playerB.toString();
-  if (a === b) return next(new Error('playerA and playerB cannot be the same'));
+  if (a === b) throw new Error('playerA and playerB cannot be the same');
 
   if (this.status === FriendshipStatus.PENDING) {
     if (!this.requester) {
-      return next(new Error('requester is required when status is PENDING'));
+      throw new Error('requester is required when status is PENDING');
     }
 
     const requesterStr = this.requester.toString();
     if (requesterStr !== a && requesterStr !== b) {
-      return next(new Error('requester must be either playerA or playerB'));
+      throw new Error('requester must be either playerA or playerB');
     }
   }
 
   this.pairKey = [a, b].sort().join('_');
-  next();
 });
 
-FriendshipSchema.pre('save', function (next) {
+FriendshipSchema.pre('save', function () {
   if (this.isModified('status') && this.status === FriendshipStatus.ACCEPTED) {
     this.requester = undefined;
   }
-  next();
 });
-FriendshipSchema.pre('updateOne', function (next) {
+FriendshipSchema.pre('updateOne', function () {
   const update = this.getUpdate();
 
   if (update && !Array.isArray(update)) {
@@ -96,5 +94,4 @@ FriendshipSchema.pre('updateOne', function (next) {
       u.$unset.requester = '';
     }
   }
-  next();
 });

@@ -1,5 +1,6 @@
 import mqtt, { MqttClient } from 'mqtt';
 import { envVars } from '../envHandler/envVars';
+import { Logger } from '@nestjs/common';
 
 /**
  * Class for handling direct communications with MQTT broker.
@@ -7,6 +8,8 @@ import { envVars } from '../envHandler/envVars';
  * Notice that it is a singleton
  */
 export default class MQTTConnector {
+  private readonly logger = new Logger(MQTTConnector.name);
+
   private constructor() {
     MQTTConnector.client = this.connect();
   }
@@ -59,6 +62,15 @@ export default class MQTTConnector {
    * @param payload what to publish
    */
   async publish(topic: string, payload: string | Buffer) {
-    MQTTConnector.client.publishAsync(topic, payload);
+    try {
+      await MQTTConnector.client.publishAsync(topic, payload);
+    } catch (error) {
+      this.logger.error(
+        `Failed to publish MQTT message to topic: ${topic}`,
+        error,
+      );
+
+      throw error;
+    }
   }
 }

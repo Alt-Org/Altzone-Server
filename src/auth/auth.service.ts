@@ -82,6 +82,11 @@ export class AuthService {
         ],
       ];
 
+    const [, lastLoginErrors] = await this.profileService.updateLastLogin(
+      profile._id,
+    );
+    if (lastLoginErrors) return [null, lastLoginErrors];
+
     const [playerResp, playerErrors] = await this.playerService.readOne({
       filter: { profile_id: profile._id },
     });
@@ -119,6 +124,8 @@ export class AuthService {
     if (sessionErrors) return [null, sessionErrors];
 
     profile['Player'] = player;
+    profile['accountDeletionWarning'] =
+      await this.profileService.getAccountDeletionWarning(profile._id);
 
     if (player?.clan_id) {
       const [clan] = await this.clanService.readOneById(player.clan_id);
@@ -319,6 +326,8 @@ export class AuthService {
     });
     if (playerErrors) return [null, playerErrors];
 
+    const lastLoginAt = new Date();
+
     const _id = new ObjectId();
 
     const payload = {
@@ -362,7 +371,30 @@ export class AuthService {
     if (updateSessionErrors)
       return await cancelTransaction(session, updateSessionErrors);
 
-    return await endTransaction(session, tokens);
+    const [, lastLoginErrors] = await this.profileService.updateLastLogin(
+      profileResp._id.toString(),
+      lastLoginAt,
+      session,
+    );
+    if (lastLoginErrors)
+      return await cancelTransaction(session, lastLoginErrors);
+
+    const [committedTokens, commitErrors] = await endTransaction(
+      session,
+      tokens,
+    );
+    if (commitErrors) return [null, commitErrors];
+
+    return [
+      {
+        ...committedTokens,
+        accountDeletionWarning:
+          await this.profileService.getAccountDeletionWarning(
+            profileResp._id.toString(),
+          ),
+      },
+      null,
+    ];
   }
 
   /**

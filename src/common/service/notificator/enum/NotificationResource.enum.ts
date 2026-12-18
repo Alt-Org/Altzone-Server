@@ -49,4 +49,9 @@ export enum NotificationResource {
    * Notification about the package race of a box testing session
    */
   PACKAGE_RACE = 'package_race',
+
+  /**
+   * Notification about the account deletion
+   */
+  ACCOUNT = 'account',
 }

@@ -29,7 +29,7 @@ describe('MQTT notification contract', () => {
   beforeEach(() => {
     publishMock = jest.fn();
     (MQTTConnector.getInstance as jest.Mock).mockReturnValue({
-      publish: publishMock,
+      publish: publishMock.mockResolvedValue(undefined),
     });
   });
 

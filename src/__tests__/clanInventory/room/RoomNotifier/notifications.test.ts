@@ -13,7 +13,7 @@ describe('RoomNotifier notifications', () => {
   let notifier: RoomNotifier;
 
   beforeEach(() => {
-    publishMock = jest.fn();
+    publishMock = jest.fn().mockResolvedValue(undefined);
     (MQTTConnector.getInstance as jest.Mock).mockReturnValue({
       publish: publishMock,
     });

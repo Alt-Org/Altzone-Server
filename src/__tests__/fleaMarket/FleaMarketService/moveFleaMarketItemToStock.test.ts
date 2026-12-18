@@ -13,7 +13,7 @@ import { ItemBookedError } from '../../../fleaMarket/errors/itemBooked.error';
 
 describe('FleaMarketService.moveFleaMarketItemToStock() integration', () => {
   let fleaMarketService: FleaMarketService;
-  let fleaMarketItemModel: Model<any>;
+  let fleaMarketItemModel: Model<any, any, any, any, any, any, any>;
   let clanModel: Model<Clan>;
   let itemModel: Model<Item>;
   let stockModel: Model<Stock>;

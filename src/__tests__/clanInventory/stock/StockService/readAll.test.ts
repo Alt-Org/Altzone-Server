@@ -14,7 +14,7 @@ describe('StockService.readAll() test suite', () => {
   let stockService: StockService;
   const stockBuilder = ClanInventoryBuilderFactory.getBuilder('Stock');
   const stockModel = StockModule.getStockModel();
-  let playerModel: mongoose.Model<any>;
+  let playerModel: mongoose.Model<any, any, any, any, any, any, any>;
   const clan_id = new ObjectId(getNonExisting_id());
   const stock1 = stockBuilder
     .setClanId(clan_id)

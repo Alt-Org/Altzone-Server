@@ -4,7 +4,7 @@ import {
   AnyBulkWriteOperation,
   AnyKeys,
   ClientSession,
-  FilterQuery,
+  QueryFilter,
   HydratedDocument,
   MongooseBulkWriteOptions,
   UpdateQuery,
@@ -85,7 +85,7 @@ export type TIServiceReadOneOptions<TObject = any> = {
    * ```
    * @see [MongoDB queries](https://www.mongodb.com/docs/manual/reference/operator/query/)
    */
-  filter: FilterQuery<TObject> | FilterQuery<TObject>[];
+  filter: QueryFilter<TObject> | QueryFilter<TObject>[];
 
   /**
    * Specifies which fields of the requested object to include.
@@ -151,7 +151,7 @@ export type TIServiceReadManyOptions<TObject = any> = {
    * ```
    * @see [MongoDB queries](https://www.mongodb.com/docs/manual/reference/operator/query/)
    */
-  filter?: FilterQuery<TObject> | FilterQuery<TObject>[];
+  filter?: QueryFilter<TObject> | QueryFilter<TObject>[];
 
   /**
    * Specifies which fields of the requested objects to include.
@@ -242,7 +242,7 @@ export type TIServiceUpdateOneOptions<TObject = any> = {
    * ```
    * @see [MongoDB queries](https://www.mongodb.com/docs/manual/reference/operator/query/)
    */
-  filter: FilterQuery<TObject> | FilterQuery<TObject>[];
+  filter: QueryFilter<TObject> | QueryFilter<TObject>[];
 
   /**
    * Optional Mongoose session for transaction support.
@@ -272,7 +272,7 @@ export type TIServiceUpdateManyOptions<TObject = any> = {
    * ```
    * @see [MongoDB queries](https://www.mongodb.com/docs/manual/reference/operator/query/)
    */
-  filter: FilterQuery<TObject> | FilterQuery<TObject>[];
+  filter: QueryFilter<TObject> | QueryFilter<TObject>[];
 
   /**
    * Optional Mongoose session for transaction support.
@@ -302,7 +302,7 @@ export type TIServiceFindOneAndUpdate<TObject = any> = {
    * ```
    * @see [MongoDB queries](https://www.mongodb.com/docs/manual/reference/operator/query/)
    */
-  filter: FilterQuery<TObject> | FilterQuery<TObject>[];
+  filter: QueryFilter<TObject> | QueryFilter<TObject>[];
 
   /**
    * Optional Mongoose session for transaction support.
@@ -352,7 +352,7 @@ export type TIServiceDeleteOneOptions<TObject = any> = {
    * ```
    * @see [MongoDB queries](https://www.mongodb.com/docs/manual/reference/operator/query/)
    */
-  filter: FilterQuery<TObject> | FilterQuery<TObject>[];
+  filter: QueryFilter<TObject> | QueryFilter<TObject>[];
 
   /**
    * Optional Mongoose session for transaction support.
@@ -382,7 +382,7 @@ export type TIServiceDeleteManyOptions<TObject = any> = {
    * ```
    * @see [MongoDB queries](https://www.mongodb.com/docs/manual/reference/operator/query/)
    */
-  filter: FilterQuery<TObject> | FilterQuery<TObject>[];
+  filter: QueryFilter<TObject> | QueryFilter<TObject>[];
 
   /**
    * Optional Mongoose session for transaction support.

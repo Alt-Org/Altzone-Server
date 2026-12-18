@@ -40,7 +40,7 @@ describe('JoinService.handleJoinRequest() test suite', () => {
   closedClan.environment = player.environment;
 
   beforeEach(async () => {
-    publishMock = jest.fn();
+    publishMock = jest.fn().mockResolvedValue(undefined);
     (MQTTConnector.getInstance as jest.Mock).mockReturnValue({
       publish: publishMock,
     });

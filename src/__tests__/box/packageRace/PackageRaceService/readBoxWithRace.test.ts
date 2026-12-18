@@ -7,6 +7,7 @@ import { PackageRaceStatus } from '../../../../box/packageRace/enum/packageRaceS
 import { envVars } from '../../../../common/service/envHandler/envVars';
 import { Environment } from '../../../../common/service/envHandler/enum/environment.enum';
 import { getNonExisting_id } from '../../../test_utils/util/getNonExisting_id';
+import { SessionStage } from '../../../../box/enum/SessionStage.enum';
 import {
   createNotStartedBox,
   createStartedBox,
@@ -128,8 +129,40 @@ describe('PackageRaceService.readBoxWithRace() test suite', () => {
     expect(errors[0].field).toBe('packageRace');
   });
 
-  it('Should return ServiceError NOT_FOUND with field packageRace if the session is not started', async () => {
+  it('Should return a PREPARING package race if the session is not started', async () => {
     const box_id = await createNotStartedBox();
+
+    const [box, errors] = await readBoxWithRace(box_id);
+
+    expect(errors).toBeNull();
+    expect(box._id.toString()).toBe(box_id);
+    expect(box.packageRace).toEqual({
+      status: PackageRaceStatus.PREPARING,
+      startedAt: null,
+      endsAt: null,
+      endedAt: null,
+      endReason: null,
+      winner_id: null,
+      isTie: false,
+      teams: [],
+    });
+  });
+
+  it('Should not store the PREPARING package race in the box', async () => {
+    const box_id = await createNotStartedBox();
+
+    await readBoxWithRace(box_id);
+
+    const boxInDB = await boxModel.findById(box_id).lean();
+    expect(boxInDB.packageRace ?? null).toBeNull();
+  });
+
+  it('Should return ServiceError NOT_FOUND with field packageRace if the session has ended without a race', async () => {
+    const box_id = await createNotStartedBox();
+    await boxModel.updateOne(
+      { _id: box_id },
+      { sessionStage: SessionStage.END },
+    );
 
     const [box, errors] = await readBoxWithRace(box_id);
 

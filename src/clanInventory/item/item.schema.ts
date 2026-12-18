@@ -58,7 +58,7 @@ export class Item {
   isFurniture: boolean;
 
   @Prop({ type: MongooseSchema.Types.ObjectId, ref: ModelName.STOCK })
-  stock_id: Stock;
+  stock_id: Stock | string;
 
   @Prop({ type: MongooseSchema.Types.ObjectId, ref: ModelName.ROOM })
   room_id: Room | string;

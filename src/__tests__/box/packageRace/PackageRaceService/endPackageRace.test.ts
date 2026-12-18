@@ -4,6 +4,7 @@ import { Environment } from '../../../../common/service/envHandler/enum/environm
 import PlayerModule from '../../../player/modules/player.module';
 import { PackageRaceService } from '../../../../box/packageRace/packageRace.service';
 import { PackageRaceStatus } from '../../../../box/packageRace/enum/packageRaceStatus.enum';
+import { PackageRaceEndReason } from '../../../../box/packageRace/enum/packageRaceEndReason.enum';
 import { SEReason } from '../../../../common/service/basicService/SEReason';
 import { envVars } from '../../../../common/service/envHandler/envVars';
 import { getNonExisting_id } from '../../../test_utils/util/getNonExisting_id';
@@ -47,6 +48,14 @@ describe('PackageRaceService.endPackageRace() test suite', () => {
     expect(race.startedAt).toEqual(raceStartedAt);
     expect(race.endsAt).toEqual(raceEndsAt);
     expect(race.teams.map((t) => t.totalPoints)).toEqual([150, 25]);
+  });
+
+  it('Should end the race with ENDED_BY_TEACHER', async () => {
+    const { box_id } = await createStartedBox();
+
+    const [race] = await service.endPackageRace(box_id);
+
+    expect(race.endReason).toBe(PackageRaceEndReason.ENDED_BY_TEACHER);
   });
 
   it('Should freeze the member counts and targets fixed at session start', async () => {
@@ -116,13 +125,16 @@ describe('PackageRaceService.endPackageRace() test suite', () => {
     expect(errors[0].reason).toBe(SEReason.NOT_ALLOWED);
   });
 
-  it('Should return ServiceError NOT_FOUND if the box session is not started', async () => {
+  it('Should return ServiceError NOT_ALLOWED if the package race is PREPARING (box session is not started)', async () => {
     const box_id = await createNotStartedBox();
 
     const [race, errors] = await service.endPackageRace(box_id);
 
     expect(race).toBeNull();
-    expect(errors).toContainSE_NOT_FOUND();
+    expect(errors[0].reason).toBe(SEReason.NOT_ALLOWED);
+    expect(errors[0].value).toBe(PackageRaceStatus.PREPARING);
+    const boxInDB = await boxModel.findById(box_id).lean();
+    expect(boxInDB.packageRace ?? null).toBeNull();
   });
 
   it('Should return ServiceError NOT_FOUND if the box does not exist', async () => {
